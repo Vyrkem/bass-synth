@@ -8,13 +8,10 @@ pub const BEND_RANGE_SEMITONES: f32 = 2.0;
 const STABLE_S: f32 = 0.008;
 /// Without bend, a note holds until the pitch is this far from it.
 const HOLD_SEMITONES: f32 = 0.6;
-/// After a new attack, time left to the tracker to report another pitch
-/// before concluding that the same note was played again.
-const REPEAT_DELAY_S: f32 = 0.065;
-/// Level rise over the recent minimum that counts as a new attack.
-const ATTACK_RATIO: f32 = 1.6;
-const VALLEY_RISE_S: f32 = 0.15;
 const BEND_INTERVAL_S: f32 = 0.005;
+/// Silence between two notes. Sent at the same instant, the end of a note can
+/// be mistaken for the end of the next one when both have the same pitch.
+const GAP_S: f32 = 0.001;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Event {
@@ -28,14 +25,12 @@ pub enum Event {
 pub struct MidiConverter {
     sample_rate: f32,
     active: Option<u8>,
+    /// Note and velocity to start once this many samples have passed.
+    upcoming: Option<(u8, f32, usize)>,
     candidate: Option<u8>,
     candidate_age: usize,
     last_pitch: f32,
     jumped: bool,
-    /// Follows the level down at once, and up slowly.
-    valley: f32,
-    /// Samples since an attack not yet explained by a new note.
-    attack_age: Option<usize>,
     bend: f32,
     bend_age: usize,
 }
@@ -45,47 +40,56 @@ impl MidiConverter {
         Self {
             sample_rate,
             active: None,
+            upcoming: None,
             candidate: None,
             candidate_age: 0,
             last_pitch: 0.0,
             jumped: false,
-            valley: 0.0,
-            attack_age: None,
             bend: 0.0,
             bend_age: 0,
         }
     }
 
-    pub fn reset(&mut self) {
-        *self = Self::new(self.sample_rate);
+    /// Forgets everything but the note being held by the receiving synth, which
+    /// still has to be released: `process` does it on the next silent sample.
+    pub fn reset(&mut self, sample_rate: f32) {
+        *self = Self { active: self.active, bend: self.bend, ..Self::new(sample_rate) };
     }
 
     /// Call once per sample. `pitch` is `None` when nothing is played, or when
     /// the conversion is off: the last note is then released.
-    pub fn process(&mut self, pitch: Option<f32>, level: f32, bends: bool, mut emit: impl FnMut(Event)) {
+    /// `repeated` tells that the held note is played again.
+    pub fn process(
+        &mut self,
+        pitch: Option<f32>,
+        repeated: bool,
+        level: f32,
+        bends: bool,
+        mut emit: impl FnMut(Event),
+    ) {
         let samples = |seconds: f32| (seconds * self.sample_rate) as usize;
-        let (stable, repeat, bend_interval) =
-            (samples(STABLE_S), samples(REPEAT_DELAY_S), samples(BEND_INTERVAL_S));
-
-        if level < self.valley {
-            self.valley = level;
-        } else {
-            self.valley += (level - self.valley) / (VALLEY_RISE_S * self.sample_rate);
-        }
+        let (stable, bend_interval) = (samples(STABLE_S), samples(BEND_INTERVAL_S));
 
         let Some(pitch) = pitch else {
             if let Some(note) = self.active.take() {
                 emit(Event::Off { note });
             }
             self.candidate = None;
-            self.attack_age = None;
+            self.upcoming = None;
             return;
         };
 
-        if let Some(age) = &mut self.attack_age {
-            *age += 1;
-        } else if self.active.is_some() && level > self.valley * ATTACK_RATIO {
-            self.attack_age = Some(0);
+        if let Some((note, velocity, wait)) = self.upcoming {
+            if wait > 0 {
+                self.upcoming = Some((note, velocity, wait - 1));
+                return;
+            }
+            self.upcoming = None;
+            // First, so that the note does not start with the previous bend.
+            self.send_bend(pitch, note, bends, &mut emit);
+            emit(Event::On { note, velocity });
+            self.active = Some(note);
+            self.last_pitch = pitch;
         }
 
         // With bends, only a sudden move is a new note; a slide is a bend, up
@@ -112,36 +116,40 @@ impl MidiConverter {
         } else {
             self.candidate = None;
             self.jumped = false;
-            if self.attack_age.is_some_and(|age| age >= repeat) {
-                self.start(wanted, level, &mut emit);
+            if let Some(note) = self.active.filter(|_| repeated) {
+                self.start(note, level, &mut emit);
             }
         }
 
         self.bend_age += 1;
         if let Some(note) = self.active.filter(|_| self.bend_age >= bend_interval) {
-            let bend = if bends {
-                (pitch - note as f32).clamp(-BEND_RANGE_SEMITONES, BEND_RANGE_SEMITONES)
-            } else {
-                0.0
-            };
-            if (bend - self.bend).abs() > 0.01 || (bend == 0.0 && self.bend != 0.0) {
-                self.bend = bend;
-                self.bend_age = 0;
-                emit(Event::Bend(bend));
-            }
+            self.send_bend(pitch, note, bends, &mut emit);
+        }
+    }
+
+    fn send_bend(&mut self, pitch: f32, note: u8, bends: bool, emit: &mut impl FnMut(Event)) {
+        let bend = if bends {
+            (pitch - note as f32).clamp(-BEND_RANGE_SEMITONES, BEND_RANGE_SEMITONES)
+        } else {
+            0.0
+        };
+        if (bend - self.bend).abs() > 0.01 || (bend == 0.0 && self.bend != 0.0) {
+            self.bend = bend;
+            self.bend_age = 0;
+            emit(Event::Bend(bend));
         }
     }
 
     fn start(&mut self, note: u8, level: f32, emit: &mut impl FnMut(Event)) {
+        let mut wait = 0;
         if let Some(note) = self.active.take() {
             emit(Event::Off { note });
+            wait = (GAP_S * self.sample_rate) as usize;
         }
         // Square root: usable velocities at ordinary playing levels.
-        emit(Event::On { note, velocity: level.clamp(0.0, 1.0).sqrt() });
-        self.active = Some(note);
+        let velocity = level.clamp(0.0, 1.0).sqrt();
+        self.upcoming = Some((note, velocity, wait));
         self.candidate = None;
         self.jumped = false;
-        self.attack_age = None;
-        self.valley = level;
     }
 }

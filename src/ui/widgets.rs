@@ -176,7 +176,7 @@ fn accept_source(
     }
 
     response.context_menu(|ui| {
-        for source in [Source::Envelope, Source::Lfo1, Source::Lfo2, Source::Note] {
+        for source in [Source::Envelope, Source::Adsr, Source::Lfo1, Source::Lfo2, Source::Note] {
             let name = Source::variants()[source.to_index()];
             if ui.button(format!("Modulate with {name}")).clicked() {
                 view.params.connect(view.setter, source, destination);
@@ -195,8 +195,8 @@ fn accept_source(
 }
 
 /// Handle to drag onto a knob.
-pub fn source_chip(ui: &mut Ui, rect: Rect, title: &str, source: Source) {
-    let response = ui.interact(rect, ui.id().with(("chip", title)), Sense::drag());
+pub fn source_chip(ui: &mut Ui, rect: Rect, title: &str, source: Source) -> Response {
+    let response = ui.interact(rect, ui.id().with(("chip", title)), Sense::click_and_drag());
     response.dnd_set_drag_payload(source);
     let color = source_color(source);
     let fill = color.gamma_multiply(if response.hovered() { 0.45 } else { 0.22 });
@@ -204,7 +204,7 @@ pub fn source_chip(ui: &mut Ui, rect: Rect, title: &str, source: Source) {
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, title, FontId::proportional(12.0), color);
     response
         .on_hover_cursor(egui::CursorIcon::Grab)
-        .on_hover_text("Drag onto a knob to modulate it");
+        .on_hover_text("Drag onto a knob to modulate it")
 }
 
 /// Shows the source being dragged under the pointer.

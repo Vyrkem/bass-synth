@@ -2,12 +2,13 @@
 
 use std::collections::VecDeque;
 
+use nih_plug::prelude::{FloatParam, Param};
 use nih_plug_egui::egui::{self, Color32, PointerButton, Pos2, Rect, Sense, Stroke, Ui, Vec2, pos2};
 
 use super::{HISTORY, INSET, LINE, View, source_color};
 use crate::dsp::FilterMode;
 use crate::modulation::{Destination, LfoShape, Source};
-use crate::params::{ChorusParams, OscParams};
+use crate::params::{AdsrParams, ChorusParams, OscParams};
 
 fn screen(ui: &mut Ui, size: Vec2, sense: Sense) -> (Rect, egui::Response) {
     let (rect, response) = ui.allocate_exact_size(size, sense);
@@ -111,6 +112,29 @@ pub fn lfo(ui: &mut Ui, size: Vec2, shape: LfoShape, phase: f32, color: Color32)
         let y = rect.center().y - value(phase) * rect.height() / 2.0;
         ui.painter().circle_filled(pos2(x, y), 3.5, color);
     }
+}
+
+/// Shape of the envelope; the line is its current value.
+pub fn adsr(ui: &mut Ui, size: Vec2, a: &AdsrParams, live: f32, color: Color32) {
+    let (rect, _) = screen(ui, size, Sense::hover());
+    let part = |param: &FloatParam| 0.02 + 0.26 * param.unmodulated_normalized_value();
+    let (attack, decay, release) = (part(&a.attack), part(&a.decay), part(&a.release));
+    let sustain = a.sustain.value();
+    // Same curve as the engine, over the drawn duration.
+    let fall = |x: f32, length: f32| 0.01_f32.powf((x / length).min(1.0));
+    let released = 1.0 - release;
+    plot(ui, rect, Stroke::new(1.8_f32, color), |x| {
+        let level = if x < attack {
+            x / attack
+        } else if x < released {
+            sustain + (1.0 - sustain) * fall(x - attack, decay)
+        } else {
+            sustain * fall(x - released, release)
+        };
+        2.0 * level - 1.0
+    });
+    let y = rect.bottom() - live.clamp(0.0, 1.0) * rect.height();
+    ui.painter().hline(rect.x_range(), y, Stroke::new(1.0_f32, color.gamma_multiply(0.5)));
 }
 
 /// Recent history of the envelope, with the gate threshold.

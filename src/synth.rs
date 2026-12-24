@@ -9,7 +9,7 @@ use crate::effects::{
     Chorus, ChorusSettings, Distortion, DistortionMode, DistortionSettings,
 };
 use crate::modulation::{
-    DESTINATION_COUNT, Destination, Lfo, LfoShape, Noise, SLOT_COUNT, SOURCE_COUNT, Slot, Source,
+    Adsr, AdsrSettings, DESTINATION_COUNT, Destination, Lfo, LfoShape, Noise, SLOT_COUNT, SOURCE_COUNT, Slot, Source,
 };
 
 /// Envelopes, LFOs and modulations are updated once per this many samples.
@@ -24,6 +24,8 @@ const GATE_RELEASE_S: f32 = 0.030;
 const GATE_SILENT: f32 = 1e-5;
 /// A pitch jump larger than this counts as a new note, not as a bend.
 const NEW_NOTE_SEMITONES: f32 = 0.6;
+/// The strength of a note is its highest level within this delay.
+const VELOCITY_S: f32 = 0.04;
 
 #[derive(Clone, Copy, Debug)]
 pub struct OscSettings {
@@ -53,6 +55,8 @@ pub struct Settings {
     pub sensitivity: f32,
     /// Envelope level that opens the gate.
     pub gate: f32,
+    /// How easily the same note played again is detected; 0 = never.
+    pub repeat: f32,
     pub glide_s: f32,
     /// Snap to the nearest semitone (loses bends and vibrato).
     pub snap: bool,
@@ -79,6 +83,7 @@ pub struct Settings {
     /// Extra attack and release of the envelope used as a modulation source.
     pub env_attack_s: f32,
     pub env_release_s: f32,
+    pub adsr: AdsrSettings,
     pub lfos: [LfoSettings; 2],
     pub mods: [Slot; SLOT_COUNT],
 
@@ -90,6 +95,7 @@ impl Settings {
     pub const DEFAULT: Self = Self {
         sensitivity: 2.0,
         gate: 0.03,
+        repeat: 0.5,
         glide_s: 0.01,
         snap: false,
         osc_a: OscSettings {
@@ -133,6 +139,13 @@ impl Settings {
         chorus: ChorusSettings { on: false, rate_hz: 0.6, depth: 0.5, mix: 0.5 },
         env_attack_s: 0.0,
         env_release_s: 0.0,
+        adsr: AdsrSettings {
+            attack_s: 0.002,
+            decay_s: 0.3,
+            sustain: 0.5,
+            release_s: 0.1,
+            amp: false,
+        },
         lfos: [
             LfoSettings { shape: LfoShape::Sine, rate_hz: 1.0, retrigger: false },
             LfoSettings { shape: LfoShape::Triangle, rate_hz: 0.3, retrigger: false },
@@ -201,6 +214,10 @@ pub struct BassSynth {
     distortion: Distortion,
     chorus: Chorus,
     lfos: [Lfo; 2],
+    adsr: Adsr,
+    /// Level at the start of the note, and seconds elapsed since.
+    velocity: f32,
+    note_age: f32,
 
     gate_open: bool,
     gate_gain: f32,
@@ -210,6 +227,8 @@ pub struct BassSynth {
     pitch: f32,
     tracking: bool,
     new_note: bool,
+    /// The held note was played again on this very sample.
+    repeated: bool,
     /// The next pitch comes out of a silence: do not glide to it.
     skip_glide: bool,
 
@@ -218,6 +237,8 @@ pub struct BassSynth {
     sources: [f32; SOURCE_COUNT],
     cutoff_hz: f32,
     controls: Controls,
+    /// `Controls::volume`, smoothed between two updates.
+    volume: f32,
     control_count: usize,
 }
 
@@ -235,12 +256,16 @@ impl BassSynth {
             distortion: Distortion::new(sample_rate),
             chorus: Chorus::new(sample_rate),
             lfos: [Lfo::new(0x9E37_79B9), Lfo::new(0x7F4A_7C15)],
+            adsr: Adsr::default(),
+            velocity: 0.0,
+            note_age: 0.0,
             gate_open: false,
             gate_gain: 0.0,
             target_pitch: None,
             pitch: 0.0,
             tracking: false,
             new_note: false,
+            repeated: false,
             skip_glide: true,
             env: 0.0,
             mod_env: 0.0,
@@ -259,6 +284,7 @@ impl BassSynth {
                 chorus_mix: 0.0,
                 volume: 0.0,
             },
+            volume: 0.0,
             control_count: 0,
         }
     }
@@ -269,6 +295,8 @@ impl BassSynth {
         self.filters = Default::default();
         self.distortion.reset();
         self.chorus.reset();
+        self.adsr.reset();
+        self.volume = 0.0;
         self.gate_open = false;
         self.gate_gain = 0.0;
         self.target_pitch = None;
@@ -283,6 +311,11 @@ impl BassSynth {
     /// Pitch being played in MIDI notes, or `None` when silent.
     pub fn playing_note(&self) -> Option<f32> {
         self.target_pitch.filter(|_| self.tracking)
+    }
+
+    /// True on the sample where the held note is found to be played again.
+    pub fn repeated(&self) -> bool {
+        self.repeated
     }
 
     /// Input level after sensitivity, 0..=1.
@@ -312,9 +345,10 @@ impl BassSynth {
         self.env = self.follower.process(input).min(1.0);
         if !self.gate_open && self.env > s.gate {
             self.gate_open = true;
-            self.tracker.forget_note();
+            self.tracker.begin_note();
         } else if self.gate_open && self.env < s.gate * GATE_HYSTERESIS {
             self.gate_open = false;
+            self.tracker.end_note();
         }
 
         let tracked = self.tracker.process(input).filter(|_| self.gate_open);
@@ -333,6 +367,8 @@ impl BassSynth {
             self.target_pitch = Some(target);
         }
         self.tracking = tracked.is_some();
+        self.repeated = self.tracker.take_repeated() && self.tracking;
+        self.new_note |= self.repeated;
 
         if self.control_count == 0 {
             self.update_controls(s);
@@ -346,7 +382,10 @@ impl BassSynth {
             (0.0, GATE_RELEASE_S)
         };
         self.gate_gain += (gate_target - self.gate_gain) / (gate_time * self.sample_rate);
-        let silent = self.gate_gain < GATE_SILENT || self.target_pitch.is_none();
+        // In amp mode, the release may outlast the string.
+        let gain = if s.adsr.amp { self.adsr.value() } else { self.gate_gain };
+        let silent = gain < GATE_SILENT || self.target_pitch.is_none();
+        self.volume += (self.controls.volume - self.volume) / CONTROL_INTERVAL as f32;
         let (voice, direct_sub) = if silent { ([0.0; 2], 0.0) } else { self.voice(s) };
 
         // Runs in silence too, to let its tail ring.
@@ -357,6 +396,7 @@ impl BassSynth {
 
     fn update_controls(&mut self, s: &Settings) {
         let dt = CONTROL_INTERVAL as f32 / self.sample_rate;
+        self.tracker.set_repeat_sensitivity(s.repeat);
 
         let time = if self.env > self.mod_env { s.env_attack_s } else { s.env_release_s };
         self.mod_env += (self.env - self.mod_env) * approach(dt, time);
@@ -366,12 +406,20 @@ impl BassSynth {
             self.skip_glide = false;
             self.pitch += (target - self.pitch) * step;
         }
+        self.note_age += dt;
         if std::mem::take(&mut self.new_note) {
+            self.adsr.trigger();
+            self.velocity = 0.0;
+            self.note_age = 0.0;
             for (lfo, settings) in self.lfos.iter_mut().zip(&s.lfos) {
                 if settings.retrigger {
                     lfo.retrigger();
                 }
             }
+        }
+
+        if self.note_age < VELOCITY_S {
+            self.velocity = self.velocity.max(self.env);
         }
 
         // The LFOs still see the previous sources, so that they can modulate
@@ -382,6 +430,8 @@ impl BassSynth {
         self.sources[Source::Lfo1 as usize] = self.lfos[0].process(s.lfos[0].shape, rate_1, dt);
         self.sources[Source::Lfo2 as usize] = self.lfos[1].process(s.lfos[1].shape, rate_2, dt);
         self.sources[Source::Note as usize] = ((self.pitch - 38.0) / 24.0).clamp(-1.0, 1.0);
+
+        self.sources[Source::Adsr as usize] = self.adsr.process(&s.adsr, self.tracking, dt);
 
         let mut sums = [0.0; DESTINATION_COUNT];
         for slot in &s.mods {
@@ -419,6 +469,11 @@ impl BassSynth {
         if s.distortion.on {
             self.distortion.configure(&s.distortion);
         }
+        let volume = if s.adsr.amp {
+            self.velocity.powf(s.dynamics) * self.adsr.value()
+        } else {
+            self.env.powf(s.dynamics)
+        };
         let q = 0.707 * (4.0 * m(Destination::Resonance, s.resonance)).exp2();
         self.controls = Controls {
             level_a: m(Destination::LevelA, a.level),
@@ -431,7 +486,7 @@ impl BassSynth {
             distortion_mid: m(Destination::DistortionMid, s.distortion.mid),
             distortion_high: m(Destination::DistortionHigh, s.distortion.high),
             chorus_mix: m(Destination::ChorusMix, s.chorus.mix),
-            volume: m(Destination::Volume, self.env.powf(s.dynamics)),
+            volume: m(Destination::Volume, volume),
         };
     }
 
@@ -475,7 +530,7 @@ impl BassSynth {
                 c.distortion_high,
             );
         }
-        let gain = c.volume * self.gate_gain;
+        let gain = self.volume * if s.adsr.amp { 1.0 } else { self.gate_gain };
         (out.map(|y| y * gain), direct_sub * gain)
     }
 }
@@ -530,7 +585,11 @@ mod tests {
             }
             let rms_db = 10.0 * (energy / count as f32).log10();
             println!("{}: {rms_db:.1} dB rms, peak {peak:.2}", preset.name);
-            assert!((rms_db - TARGET_DB).abs() < 0.5, "{} at {rms_db:.1} dB", preset.name);
+            // A short sound is as loud as a long one with less energy.
+            let adsr = preset.settings.adsr;
+            let short = adsr.amp && adsr.sustain == 0.0;
+            let target = if short { TARGET_DB - 4.0 } else { TARGET_DB };
+            assert!((rms_db - target).abs() < 0.5, "{} at {rms_db:.1} dB", preset.name);
         }
     }
 
@@ -578,7 +637,7 @@ mod tests {
     /// Every routing at full depth: the output must stay finite and bounded.
     #[test]
     fn survives_every_modulation_at_full_depth() {
-        for source in [Source::Envelope, Source::Lfo1, Source::Lfo2, Source::Note] {
+        for source in [Source::Envelope, Source::Lfo1, Source::Lfo2, Source::Note, Source::Adsr] {
             for index in 1..DESTINATION_COUNT {
                 let destination = Destination::from_index(index);
                 for amount in [-1.0, 1.0] {
@@ -658,7 +717,7 @@ mod tests {
         let mut events = Vec::new();
         for &x in signal.iter().chain(&[0.0; 48_000]) {
             synth.process(x, &Settings::DEFAULT);
-            midi.process(synth.playing_note(), synth.level(), bends, |e| events.push(e));
+            midi.process(synth.playing_note(), synth.repeated(), synth.level(), bends, |e| events.push(e));
         }
         events
     }
@@ -771,5 +830,162 @@ mod tests {
             .map(|i| 0.2 * Shape::Sine.value((i as f32 * 587.33 / SR).fract(), 0.0))
             .collect();
         assert_eq!(heard(&signal), [None, Some(74)]);
+    }
+
+    /// Runs the ADSR as a short pluck; returns its value and the output.
+    fn play_adsr(signal: &[f32], release_s: f32) -> Vec<(f32, f32)> {
+        let mut settings = Settings::DEFAULT;
+        settings.adsr =
+            AdsrSettings { attack_s: 0.002, decay_s: 0.1, sustain: 0.0, release_s, amp: true };
+        let mut synth = BassSynth::new(SR);
+        signal
+            .iter()
+            .map(|&x| {
+                let out = synth.process(x, &settings)[0];
+                (synth.sources()[Source::Adsr as usize], out)
+            })
+            .collect()
+    }
+
+    fn starts(run: &[(f32, f32)]) -> usize {
+        run.windows(2).filter(|w| w[0].0 < 0.9 && w[1].0 >= 0.9).count()
+    }
+
+    #[test]
+    fn adsr_starts_once_per_note_including_repeats() {
+        for freq in [30.87, 41.2, 55.0, 73.42, 98.0, 196.0] {
+            assert_eq!(starts(&play_adsr(&pluck(freq, 1.0, SR), 0.05)), 1, "{freq} Hz held");
+            let repeated: Vec<f32> = (0..4).flat_map(|_| pluck(freq, 0.4, SR)).collect();
+            assert_eq!(starts(&play_adsr(&repeated, 0.05)), 4, "{freq} Hz repeated");
+        }
+        // Large leaps both ways must not fire on the old note first.
+        let leaps: Vec<f32> =
+            [196.0, 30.87, 98.0, 41.2, 196.0].iter().flat_map(|&f| pluck(f, 0.4, SR)).collect();
+        assert_eq!(starts(&play_adsr(&leaps, 0.05)), 5);
+    }
+
+    #[test]
+    fn adsr_shapes_the_volume_whatever_the_string_does() {
+        // Short although the string rings.
+        let run = play_adsr(&pluck(55.0, 0.6, SR), 0.05);
+        let peak = run.iter().map(|y| y.1.abs()).fold(0.0, f32::max);
+        assert!(peak > 0.1);
+        assert!(run[24_000..].iter().all(|y| y.1.abs() < 0.001));
+
+        // Still ringing 0.2 s after the string is muted, then silent.
+        let mut signal = pluck(55.0, 0.08, SR);
+        signal.resize(96_000, 0.0);
+        let mut settings = Settings::DEFAULT;
+        settings.adsr = AdsrSettings {
+            attack_s: 0.002,
+            decay_s: 0.1,
+            sustain: 1.0,
+            release_s: 1.0,
+            amp: true,
+        };
+        let mut synth = BassSynth::new(SR);
+        let out: Vec<f32> = signal.iter().map(|&x| synth.process(x, &settings)[0]).collect();
+        assert!(out[14_000..18_000].iter().any(|y| y.abs() > 0.03));
+        assert!(out[95_000..].iter().all(|y| y.abs() < 0.001));
+    }
+
+    /// Same string again, but softer and softer.
+    #[test]
+    fn midi_hears_softer_repeats() {
+        let signal: Vec<f32> = [1.0, 0.6, 0.4, 0.25]
+            .iter()
+            .flat_map(|gain| pluck(41.2, 0.5, SR).into_iter().map(move |x| x * gain))
+            .collect();
+        assert_eq!(started(&to_midi(&signal, false)), [28; 4]);
+    }
+
+    #[test]
+    fn a_swelling_string_is_a_single_note() {
+        for (rate, depth, attack) in
+            [(2.3, 0.35, 0.002), (4.0, 0.2, 0.002), (0.0, 0.0, 0.03), (0.0, 0.0, 0.08)]
+        {
+            let signal: Vec<f32> = (0..72_000)
+                .map(|i| {
+                    let t = i as f32 / SR;
+                    let swell = 1.0 - depth + depth * Shape::Sine.value((rate * t + 0.25).fract(), 0.0);
+                    let x = Shape::Saw.value((55.0 * t).fract(), 0.0);
+                    0.2 * x * swell * (t / attack).min(1.0) * (-0.5 * t).exp()
+                })
+                .collect();
+            assert_eq!(started(&to_midi(&signal, false)), [33], "{rate} Hz, {attack} s");
+            assert_eq!(starts(&play_adsr(&signal, 0.05)), 1, "{rate} Hz, {attack} s");
+        }
+    }
+
+    #[test]
+    fn midi_reset_releases_the_held_note() {
+        let mut midi = MidiConverter::new(SR);
+        let mut events = Vec::new();
+        for _ in 0..4_800 {
+            midi.process(Some(33.0), false, 0.5, false, |e| events.push(e));
+        }
+        midi.reset(44_100.0);
+        midi.process(None, false, 0.0, false, |e| events.push(e));
+        assert_eq!(started(&events), [33]);
+        assert_eq!(events.last(), Some(&Event::Off { note: 33 }));
+    }
+
+    #[test]
+    fn midi_notes_start_with_their_own_bend() {
+        let mut midi = MidiConverter::new(SR);
+        let mut events = Vec::new();
+        for pitch in [33.4, 40.0] {
+            for _ in 0..4_800 {
+                midi.process(Some(pitch), false, 0.5, true, |e| events.push(e));
+            }
+        }
+        let second = events.iter().rposition(|e| matches!(e, Event::On { note: 40, .. })).unwrap();
+        assert_eq!(events[second - 1], Event::Bend(0.0));
+        assert_eq!(events[second - 2], Event::Off { note: 33 });
+    }
+
+    /// A note left to die for several seconds, over hum, hiss, an uneven
+    /// vibration and two other strings ringing in sympathy.
+    #[test]
+    fn a_dying_note_does_not_start_again() {
+        for freq in [30.87, 41.2, 55.0, 73.42, 98.0] {
+            for gain in [0.1, 0.4] {
+                let mut noise = crate::modulation::Noise::new(7);
+                let sine = |f: f32, i: usize| {
+                    Shape::Sine.value((f as f64 * i as f64 / SR as f64).fract() as f32, 0.0)
+                };
+                let signal: Vec<f32> = (0..6 * 48_000)
+                    .map(|i| {
+                        let t = i as f32 / SR;
+                        let uneven = 0.8 + 0.2 * sine(0.9, i + 13_000);
+                        let string: f32 = (1..=7)
+                            .map(|h| {
+                                let h = h as f32;
+                                sine(freq * h, i) / h * (-t * 0.4 * (1.0 + h)).exp()
+                            })
+                            .sum();
+                        let others = 0.015 * (sine(55.0, i) + sine(73.42, i));
+                        gain * (string * uneven + others)
+                            + 0.001 * sine(60.0, i)
+                            + 0.0005 * noise.next()
+                    })
+                    .collect();
+                assert_eq!(started(&to_midi(&signal, false)).len(), 1, "{freq} Hz, gain {gain}");
+                assert_eq!(starts(&play_adsr(&signal, 0.05)), 1, "{freq} Hz, gain {gain}");
+            }
+        }
+    }
+
+    /// Requiring real plucks must not swallow quiet playing.
+    #[test]
+    fn hears_a_soft_note_after_a_loud_one() {
+        for gain in [0.5, 0.25, 0.15] {
+            let mut signal = pluck(41.2, 0.5, SR);
+            for (i, x) in signal[21_600..].iter_mut().enumerate() {
+                *x *= (-(i as f32) / 480.0).exp();
+            }
+            signal.extend(pluck(73.42, 0.4, SR).iter().map(|x| x * gain));
+            assert_eq!(started(&to_midi(&signal, false)), [28, 38], "gain {gain}");
+        }
     }
 }

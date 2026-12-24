@@ -13,7 +13,7 @@ use nih_plug_egui::egui::{self, Align2, Color32, FontId, Rect, Sense, Ui, pos2, 
 use nih_plug_egui::create_egui_editor;
 
 use crate::modulation::{Destination, SLOT_COUNT, SOURCE_COUNT, Slot, Source};
-use crate::params::{EDITOR_SIZE, LfoParams, OscParams, SlotParams, SynthParams, SynthStatus};
+use crate::params::{EDITOR_SIZE, OscParams, SlotParams, SynthParams, SynthStatus};
 use crate::presets::PRESETS;
 use widgets::{amount_bar, choice_row, combo, knob, source_chip, toggle};
 
@@ -36,6 +36,7 @@ pub fn source_color(source: Source) -> Color32 {
         Source::Envelope => Color32::from_rgb(255, 178, 66),
         Source::Lfo1 => Color32::from_rgb(64, 214, 208),
         Source::Lfo2 => Color32::from_rgb(255, 112, 158),
+        Source::Adsr => Color32::from_rgb(255, 236, 110),
         Source::Note => Color32::from_rgb(178, 214, 90),
     }
 }
@@ -56,6 +57,8 @@ enum Tab {
 #[derive(Default)]
 struct EditorMemory {
     tab: Tab,
+    /// LFO shown in the shared panel.
+    lfo: usize,
     envelope: VecDeque<f32>,
 }
 
@@ -197,13 +200,34 @@ fn draw_global_tab(ui: &mut Ui, rect: Rect, view: &View) {
         ui.label(egui::RichText::new(help).size(12.0).color(DIM));
         ui.add_space(12.0);
     };
+    let knob_option = |ui: &mut Ui, knob: &dyn Fn(&mut Ui), help: &str| {
+        ui.horizontal(|ui| {
+            knob(ui);
+            ui.label(egui::RichText::new(help).size(12.0).color(DIM));
+        });
+        ui.add_space(8.0);
+    };
     panel(ui, row[0], "TRACKING", NEUTRAL, |ui| {
         ui.add_space(6.0);
         option(ui, &p.snap, "Snap", "Plays exact semitones. Bends, slides and vibrato are lost.");
+        knob_option(
+            ui,
+            &|ui| {
+                knob(ui, view, &p.repeat, "Repeat", NEUTRAL, Destination::None);
+            },
+            "How easily playing the same note again restarts it.\nLower it if notes trigger twice, raise it if some are missed.",
+        );
     });
     panel(ui, row[1], "MIDI", NEUTRAL, |ui| {
         ui.add_space(6.0);
         option(ui, &p.midi_out, "MIDI out", "Sends the notes you play to other instruments.");
+        knob_option(
+            ui,
+            &|ui| {
+                knob(ui, view, &p.midi_octave, "Octave", NEUTRAL, Destination::None);
+            },
+            "Shifts the notes sent, not the sound of this synth.",
+        );
         option(
             ui,
             &p.midi_bend,
@@ -213,11 +237,11 @@ fn draw_global_tab(ui: &mut Ui, rect: Rect, view: &View) {
     });
 }
 
-fn draw_sources(ui: &mut Ui, rect: Rect, view: &View, memory: &EditorMemory) {
+fn draw_sources(ui: &mut Ui, rect: Rect, view: &View, memory: &mut EditorMemory) {
     let p = view.params;
-    let row = split_columns(rect, &[278.0, 266.0, 266.0, 130.0]);
-    let title = source_panel(ui, row[0], view, "ENVELOPE", Source::Envelope, |ui| {
-        displays::envelope(ui, vec2(262.0, 44.0), &memory.envelope, p.gate.value());
+    let row = split_columns(rect, &[266.0, 266.0, 266.0, 142.0]);
+    let title = source_panel(ui, row[0], "FOLLOWER", Source::Envelope, |ui| {
+        displays::envelope(ui, vec2(252.0, 44.0), &memory.envelope, p.gate.value());
         ui.horizontal(|ui| {
             let color = source_color(Source::Envelope);
             knob(ui, view, &p.sensitivity, "Sensitivity", color, Destination::None);
@@ -229,9 +253,8 @@ fn draw_sources(ui: &mut Ui, rect: Rect, view: &View, memory: &EditorMemory) {
     // The played note has no panel of its own: its chip sits next to this one.
     let chip = Rect::from_min_size(title.right_top() + vec2(6.0, 0.0), vec2(52.0, title.height()));
     source_chip(ui, chip, "NOTE", Source::Note);
-    for (i, source) in [Source::Lfo1, Source::Lfo2].into_iter().enumerate() {
-        draw_lfo(ui, row[i + 1], view, i, source, &p.lfos[i]);
-    }
+    draw_adsr(ui, row[1], view);
+    draw_lfos(ui, row[2], view, &mut memory.lfo);
     panel(ui, row[3], "VOICE", NEUTRAL, |ui| {
         ui.horizontal(|ui| {
             knob(ui, view, &p.synth_level, "Synth", NEUTRAL, Destination::Volume);
@@ -288,7 +311,6 @@ fn panel(ui: &mut Ui, rect: Rect, title: &str, color: Color32, contents: impl Fn
 fn source_panel(
     ui: &mut Ui,
     rect: Rect,
-    _view: &View,
     title: &str,
     source: Source,
     contents: impl FnOnce(&mut Ui),
@@ -505,22 +527,62 @@ fn draw_chorus(ui: &mut Ui, rect: Rect, view: &View) {
     });
 }
 
-fn draw_lfo(ui: &mut Ui, rect: Rect, view: &View, index: usize, source: Source, lfo: &LfoParams) {
-    let color = source_color(source);
-    let rate = [Destination::Lfo1Rate, Destination::Lfo2Rate][index];
-    let title = ["LFO 1", "LFO 2"][index];
-    source_panel(ui, rect, view, title, source, |ui| {
-        displays::lfo(ui, vec2(250.0, 44.0), lfo.shape.value(), view.lfo_phases[index], color);
+fn draw_adsr(ui: &mut Ui, rect: Rect, view: &View) {
+    let a = &view.params.adsr;
+    let color = source_color(Source::Adsr);
+    source_panel(ui, rect, "ADSR", Source::Adsr, |ui| {
+        let live = view.sources[Source::Adsr as usize];
+        displays::adsr(ui, vec2(252.0, 44.0), a, live, color);
         ui.horizontal(|ui| {
-            knob(ui, view, &lfo.rate, "Rate", color, rate);
-            ui.vertical(|ui| {
-                combo(ui, view, &lfo.shape, 170.0);
-                combo(ui, view, &lfo.sync, 170.0).on_hover_text("Lock to the project tempo");
-                toggle(ui, view, &lfo.retrigger, "Retrigger")
-                    .on_hover_text("Restart on each new note");
+            knob(ui, view, &a.attack, "Attack", color, Destination::None);
+            knob(ui, view, &a.decay, "Decay", color, Destination::None);
+            knob(ui, view, &a.sustain, "Sustain", color, Destination::None);
+            knob(ui, view, &a.release, "Release", color, Destination::None);
+        });
+    });
+    let corner = Rect::from_min_size(rect.right_top() + vec2(-86.0, 3.0), vec2(82.0, 20.0));
+    ui.allocate_new_ui(egui::UiBuilder::new().id_salt("amp").max_rect(corner), |ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            toggle(ui, view, &a.amp, "To volume")
+                .on_hover_text("The ADSR shapes the volume, instead of the string");
+        });
+    });
+}
+
+/// Both LFOs share a panel: click a chip to show one, drag it to route it.
+fn draw_lfos(ui: &mut Ui, rect: Rect, view: &View, shown: &mut usize) {
+    let titles = ["LFO 1", "LFO 2"];
+    let sources = [Source::Lfo1, Source::Lfo2];
+    let index = (*shown).min(1);
+    let color = source_color(sources[index]);
+    let lfo = &view.params.lfos[index];
+    let rate = [Destination::Lfo1Rate, Destination::Lfo2Rate][index];
+
+    panel(ui, rect, "", NEUTRAL, |ui| {
+        ui.push_id(titles[index], |ui| {
+            displays::lfo(ui, vec2(252.0, 44.0), lfo.shape.value(), view.lfo_phases[index], color);
+            ui.horizontal(|ui| {
+                knob(ui, view, &lfo.rate, "Rate", color, rate);
+                ui.vertical(|ui| {
+                    combo(ui, view, &lfo.shape, 170.0);
+                    combo(ui, view, &lfo.sync, 170.0).on_hover_text("Lock to the project tempo");
+                    toggle(ui, view, &lfo.retrigger, "Retrigger")
+                        .on_hover_text("Restart on each note");
+                });
             });
         });
     });
+    for i in 0..2 {
+        let left = rect.left_top() + vec2(6.0 + 66.0 * i as f32, 4.0);
+        let chip = Rect::from_min_size(left, vec2(60.0, 18.0));
+        if source_chip(ui, chip, titles[i], sources[i]).clicked() {
+            *shown = i;
+        }
+        if i == index {
+            let line = Rect::from_min_max(pos2(chip.left(), chip.bottom() - 2.0), chip.max);
+            ui.painter().rect_filled(line, 1.0, color);
+        }
+    }
 }
 
 fn draw_slot(ui: &mut Ui, view: &View, slot: &SlotParams) {

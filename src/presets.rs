@@ -1,16 +1,16 @@
 //! Factory presets.
 //!
-//! A preset changes the sound only. Sensitivity and gate depend on the bass
+//! A preset changes the sound only. Sensitivity, gate and repeat depend on the bass
 //! and the player, and the dry level on the routing, so they are left alone.
 
 use crate::dsp::{FilterMode, Shape};
 use crate::effects::{ChorusSettings, DistortionMode, DistortionSettings};
-use crate::modulation::{Destination as To, LfoShape, SLOT_COUNT, Slot, Source as From};
+use crate::modulation::{AdsrSettings, Destination as To, LfoShape, SLOT_COUNT, Slot, Source as From};
 use crate::synth::{LfoSettings, OscSettings, Settings};
 
 pub struct Preset {
     pub name: &'static str,
-    /// `sensitivity` and `gate` are ignored.
+    /// `sensitivity`, `gate` and `repeat` are ignored.
     pub settings: Settings,
     /// Also compensates for the loudness differences between presets.
     pub synth_level: f32,
@@ -288,6 +288,7 @@ pub const PRESETS: [Preset; 15] = [
         synth_level: 0.412,
     },
     // Hollow and metallic: B on the third harmonic, FM only on the attack.
+    // Short even when the string rings.
     Preset {
         name: "FM Stab",
         settings: Settings {
@@ -307,19 +308,30 @@ pub const PRESETS: [Preset; 15] = [
             glide_s: 0.0,
             snap: true,
             fm: 0.1,
-            sub: 0.45,
+            sub: 0.6,
             sub_octave: 0,
             sub_direct: true,
             drive: 0.15,
             cutoff_hz: 900.0,
             resonance: 0.15,
-            env_amount: 0.6,
+            env_amount: 0.15,
             chorus: ChorusSettings { on: true, rate_hz: 0.5, depth: 0.4, mix: 0.35 },
-            mods: mods([Slot::new(From::Envelope, To::Fm, 0.9)]),
-            dynamics: 0.8,
+            adsr: AdsrSettings {
+                attack_s: 0.001,
+                decay_s: 0.45,
+                sustain: 0.0,
+                release_s: 0.12,
+                amp: true,
+            },
+            mods: mods([
+                Slot::new(From::Adsr, To::Fm, 0.5),
+                Slot::new(From::Adsr, To::Cutoff, 0.35),
+                Slot::new(From::Envelope, To::Fm, 0.2),
+            ]),
+            dynamics: 0.3,
             ..INIT
         },
-        synth_level: 0.813,
+        synth_level: 0.851,
     },
     // Drawbars: sub, A and B are harmonics 1, 2 and 3.
     Preset {

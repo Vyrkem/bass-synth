@@ -11,9 +11,11 @@ pub enum Source {
     Lfo2,
     /// Pitch played, -1..=1 over two octaves around the open D string.
     Note,
+    /// Envelope restarted on each note, 0..=1.
+    Adsr,
 }
 
-pub const SOURCE_COUNT: usize = 5;
+pub const SOURCE_COUNT: usize = 6;
 
 impl Source {
     pub fn is_bipolar(self) -> bool {
@@ -156,6 +158,63 @@ impl Lfo {
         };
         self.out += (target - self.out) * (dt / LFO_SMOOTH_S).min(1.0);
         self.out
+    }
+}
+
+// ─── ADSR ──────────────────────────────────────────────────────────────────
+
+#[derive(Clone, Copy, Debug)]
+pub struct AdsrSettings {
+    pub attack_s: f32,
+    pub decay_s: f32,
+    /// 0..=1
+    pub sustain: f32,
+    pub release_s: f32,
+    /// Shapes the volume, instead of the level of the string.
+    pub amp: bool,
+}
+
+/// Decay and release times are given for this distance to the target (-40 dB).
+const SETTLED: f32 = 0.01;
+
+#[derive(Default)]
+pub struct Adsr {
+    value: f32,
+    attacking: bool,
+}
+
+impl Adsr {
+    /// Restarts from the current value: no click on fast notes.
+    pub fn trigger(&mut self) {
+        self.attacking = true;
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn value(&self) -> f32 {
+        self.value
+    }
+
+    /// Advances by `dt` seconds. `held` is false once the note is over.
+    pub fn process(&mut self, s: &AdsrSettings, held: bool, dt: f32) -> f32 {
+        let toward = |value: f32, target: f32, time: f32| {
+            target + (value - target) * SETTLED.powf(dt / time.max(0.001))
+        };
+        if !held {
+            self.attacking = false;
+            self.value = toward(self.value, 0.0, s.release_s);
+        } else if self.attacking {
+            self.value += dt / s.attack_s.max(0.0005);
+            if self.value >= 1.0 {
+                self.value = 1.0;
+                self.attacking = false;
+            }
+        } else {
+            self.value = toward(self.value, s.sustain, s.decay_s);
+        }
+        self.value
     }
 }
 

@@ -9,7 +9,7 @@ use nih_plug_egui::EguiState;
 
 use crate::dsp::{FilterMode, MAX_UNISON, Shape};
 use crate::effects::{ChorusSettings, DistortionMode, DistortionSettings};
-use crate::modulation::{Destination, LfoShape, SLOT_COUNT, SOURCE_COUNT, Slot, Source};
+use crate::modulation::{AdsrSettings, Destination, LfoShape, SLOT_COUNT, SOURCE_COUNT, Slot, Source};
 use crate::presets::Preset;
 use crate::synth::{BassSynth, LfoSettings, OscSettings, Settings};
 
@@ -69,10 +69,11 @@ param_enum!(LfoShape {
 
 param_enum!(Source {
     None = "none", "-";
-    Envelope = "env", "Envelope";
+    Envelope = "env", "Follower";
     Lfo1 = "lfo1", "LFO 1";
     Lfo2 = "lfo2", "LFO 2";
     Note = "note", "Note";
+    Adsr = "adsr", "ADSR";
 });
 
 param_enum!(Destination {
@@ -266,6 +267,51 @@ impl OscParams {
         set(setter, &self.detune, detune_cents);
         set(setter, &self.width, width);
         set(setter, &self.level, level);
+    }
+}
+
+#[derive(Params)]
+pub struct AdsrParams {
+    #[id = "adatk"]
+    pub attack: FloatParam,
+    #[id = "addec"]
+    pub decay: FloatParam,
+    #[id = "adsus"]
+    pub sustain: FloatParam,
+    #[id = "adrel"]
+    pub release: FloatParam,
+    #[id = "adamp"]
+    pub amp: BoolParam,
+}
+
+impl AdsrParams {
+    fn new(d: &AdsrSettings) -> Self {
+        Self {
+            attack: milliseconds("ADSR attack", d.attack_s, 2000.0),
+            decay: milliseconds("ADSR decay", d.decay_s, 4000.0),
+            sustain: percent("ADSR sustain", d.sustain),
+            release: milliseconds("ADSR release", d.release_s, 4000.0),
+            amp: BoolParam::new("ADSR to volume", d.amp),
+        }
+    }
+
+    fn next(&self, steps: u32) -> AdsrSettings {
+        AdsrSettings {
+            attack_s: self.attack.value() / 1000.0,
+            decay_s: self.decay.value() / 1000.0,
+            sustain: self.sustain.smoothed.next_step(steps),
+            release_s: self.release.value() / 1000.0,
+            amp: self.amp.value(),
+        }
+    }
+
+    fn load(&self, setter: &ParamSetter, adsr: AdsrSettings) {
+        let AdsrSettings { attack_s, decay_s, sustain, release_s, amp } = adsr;
+        set(setter, &self.attack, attack_s * 1000.0);
+        set(setter, &self.decay, decay_s * 1000.0);
+        set(setter, &self.sustain, sustain);
+        set(setter, &self.release, release_s * 1000.0);
+        set(setter, &self.amp, amp);
     }
 }
 
@@ -476,6 +522,8 @@ pub struct SynthParams {
     pub sensitivity: FloatParam,
     #[id = "gate"]
     pub gate: FloatParam,
+    #[id = "repeat"]
+    pub repeat: FloatParam,
     #[id = "glide"]
     pub glide: FloatParam,
     #[id = "snap"]
@@ -517,6 +565,8 @@ pub struct SynthParams {
     pub env_attack: FloatParam,
     #[id = "envrel"]
     pub env_release: FloatParam,
+    #[nested(group = "ADSR")]
+    pub adsr: AdsrParams,
     #[nested(array, group = "LFO")]
     pub lfos: [LfoParams; 2],
     #[nested(array, group = "Modulation")]
@@ -531,6 +581,8 @@ pub struct SynthParams {
 
     #[id = "midi"]
     pub midi_out: BoolParam,
+    #[id = "midoct"]
+    pub midi_octave: IntParam,
     #[id = "midbnd"]
     pub midi_bend: BoolParam,
 }
@@ -544,6 +596,7 @@ impl Default for SynthParams {
 
             sensitivity: decibels("Sensitivity", d.sensitivity, -12.0, 30.0),
             gate: decibels("Gate", d.gate, -60.0, -10.0),
+            repeat: percent("Repeat sensitivity", d.repeat),
             glide: milliseconds("Glide", d.glide_s, 500.0),
             snap: BoolParam::new("Snap to semitone", d.snap),
 
@@ -568,8 +621,9 @@ impl Default for SynthParams {
             distortion: DistortionParams::new(&d.distortion),
             chorus: ChorusParams::new(&d.chorus),
 
-            env_attack: milliseconds("Envelope attack", d.env_attack_s, 1000.0),
-            env_release: milliseconds("Envelope release", d.env_release_s, 3000.0),
+            env_attack: milliseconds("Follower attack", d.env_attack_s, 1000.0),
+            env_release: milliseconds("Follower release", d.env_release_s, 3000.0),
+            adsr: AdsrParams::new(&d.adsr),
             lfos: std::array::from_fn(|i| LfoParams::new(i + 1, &d.lfos[i])),
             mods: std::array::from_fn(|i| SlotParams::new(i + 1, &d.mods[i])),
 
@@ -579,6 +633,7 @@ impl Default for SynthParams {
             dry_level: percent("Dry level", 0.3),
 
             midi_out: BoolParam::new("MIDI out", false),
+            midi_octave: IntParam::new("MIDI octave", 0, IntRange::Linear { min: -3, max: 4 }),
             midi_bend: BoolParam::new("MIDI pitch bend", false),
         }
     }
@@ -598,6 +653,7 @@ impl SynthParams {
         let Settings {
             sensitivity: _,
             gate: _,
+            repeat: _,
             glide_s,
             snap,
             osc_a,
@@ -616,6 +672,7 @@ impl SynthParams {
             chorus,
             env_attack_s,
             env_release_s,
+            adsr,
             lfos,
             mods,
             dynamics,
@@ -638,6 +695,7 @@ impl SynthParams {
         self.chorus.load(setter, chorus);
         set(setter, &self.env_attack, env_attack_s * 1000.0);
         set(setter, &self.env_release, env_release_s * 1000.0);
+        self.adsr.load(setter, adsr);
         for (params, lfo) in self.lfos.iter().zip(lfos) {
             params.load(setter, lfo);
         }
@@ -678,6 +736,7 @@ impl SynthParams {
         Settings {
             sensitivity: self.sensitivity.smoothed.next_step(steps),
             gate: self.gate.smoothed.next_step(steps),
+            repeat: self.repeat.value(),
             glide_s: self.glide.value() / 1000.0,
             snap: self.snap.value(),
             osc_a: self.osc_a.next(steps),
@@ -696,6 +755,7 @@ impl SynthParams {
             chorus: self.chorus.next(steps),
             env_attack_s: self.env_attack.value() / 1000.0,
             env_release_s: self.env_release.value() / 1000.0,
+            adsr: self.adsr.next(steps),
             lfos: std::array::from_fn(|i| self.lfos[i].next(steps, tempo)),
             mods: std::array::from_fn(|i| Slot {
                 amount: self.mods[i].amount.smoothed.next_step(steps),
@@ -800,6 +860,10 @@ mod tests {
                 (&p.chorus.mix, s.chorus.mix),
                 (&p.env_attack, s.env_attack_s * 1000.0),
                 (&p.env_release, s.env_release_s * 1000.0),
+                (&p.adsr.attack, s.adsr.attack_s * 1000.0),
+                (&p.adsr.decay, s.adsr.decay_s * 1000.0),
+                (&p.adsr.sustain, s.adsr.sustain),
+                (&p.adsr.release, s.adsr.release_s * 1000.0),
                 (&p.lfos[0].rate, s.lfos[0].rate_hz),
                 (&p.lfos[1].rate, s.lfos[1].rate_hz),
                 (&p.dynamics, s.dynamics),

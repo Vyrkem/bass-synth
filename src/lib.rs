@@ -31,6 +31,7 @@ struct BassSynthPlugin {
     status: Arc<SynthStatus>,
     synth: BassSynth,
     midi: MidiConverter,
+    sample_rate: f32,
 }
 
 impl Default for BassSynthPlugin {
@@ -40,6 +41,7 @@ impl Default for BassSynthPlugin {
             status: Arc::default(),
             synth: BassSynth::new(48_000.0),
             midi: MidiConverter::new(48_000.0),
+            sample_rate: 48_000.0,
         }
     }
 }
@@ -99,13 +101,14 @@ impl Plugin for BassSynthPlugin {
         _context: &mut impl InitContext<Self>,
     ) -> bool {
         self.synth = BassSynth::new(buffer_config.sample_rate);
-        self.midi = MidiConverter::new(buffer_config.sample_rate);
+        self.sample_rate = buffer_config.sample_rate;
+        self.midi.reset(self.sample_rate);
         true
     }
 
     fn reset(&mut self) {
         self.synth.reset();
-        self.midi.reset();
+        self.midi.reset(self.sample_rate);
     }
 
     fn process(
@@ -124,6 +127,7 @@ impl Plugin for BassSynthPlugin {
 
         let tempo = context.transport().tempo.unwrap_or(120.0) as f32;
         let bends = self.params.midi_bend.value();
+        let midi_shift = 12.0 * self.params.midi_octave.value() as f32;
         let mut settings = self.params.next_settings(0, tempo);
         for (i, mut frame) in buffer.iter_samples().enumerate() {
             if i % CONTROL_INTERVAL == 0 {
@@ -141,8 +145,13 @@ impl Plugin for BassSynthPlugin {
                 *sample = *sample * dry_level + wet * wet_level;
             }
 
-            let note = self.synth.playing_note().filter(|_| self.params.midi_out.value());
-            self.midi.process(note, self.synth.level(), bends, |event| {
+            let note = self
+                .synth
+                .playing_note()
+                .filter(|_| self.params.midi_out.value())
+                .map(|note| note + midi_shift);
+            let repeated = self.synth.repeated();
+            self.midi.process(note, repeated, self.synth.level(), bends, |event| {
                 context.send_event(note_event(event, i as u32));
             });
         }

@@ -234,6 +234,10 @@ const YIN_THRESHOLD: f32 = 0.15;
 /// Higher = fewer glitches, but one more hop of latency each.
 const CONFIRMATIONS: u32 = 3;
 const SAME_NOTE_SEMITONES: f32 = 0.5;
+/// Without a pluck (hammer-on, slide), a new note must also be steady: hum
+/// drags the pitch of a dying note around, a fretted note stays in place.
+const UNPLUCKED_CONFIRMATIONS: u32 = 8;
+const STEADY_SEMITONES: f32 = 0.12;
 
 /// A YIN dip this deep is trusted at once; shallower ones are averaged, which
 /// steadies the end of the notes, where hum and noise catch up.
@@ -248,7 +252,12 @@ const ATTACK_S: f32 = 0.15;
 /// Without attack, below this fraction of the note's peak, another pitch is
 /// hum or another string heard behind a finished note, not a new note.
 const FADED: f32 = 0.25;
-const PEAK_DECAY_S: f32 = 2.0;
+/// Slower than a string fades, or the end of a note would look loud.
+const PEAK_DECAY_S: f32 = 5.0;
+/// A pluck raises the level by at least this fraction of the recent peak.
+/// Under a dying note, hum and sympathetic strings fluctuate a lot compared
+/// to themselves, but not compared to what was just played.
+const SIGNIFICANT: f32 = 0.1;
 /// The note is over once another pitch has been heard this long behind it.
 const OVER_S: f32 = 0.03;
 
@@ -265,6 +274,21 @@ const DOUBTFUL_DRIFT_SEMITONES: f32 = 0.25;
 const MIXED_DELAY_S: f32 = 0.05;
 const MIXED_THRESHOLD: f32 = 0.5;
 const MIXED_CONFIRMATIONS: u32 = 6;
+
+/// Time needed to lock on a note: a fixed part, and some periods of it. An
+/// attack that has not changed the pitch by then is the same note again.
+const LOCK_FIXED_S: f32 = 0.022;
+const LOCK_PERIODS: f32 = 1.35;
+/// A pluck raises the level within this many analyses (~35 ms); the swell of
+/// a string beating with itself or another takes several times longer.
+const PLUCK_HOPS: usize = 13;
+/// A swell was already rising before that; a pluck comes out of a steady or
+/// falling level.
+const PLUCK_STEADY_RATIO: f32 = 1.15;
+/// Two plucks are separated by at least this much without a sharp rise.
+const PLUCK_GAP_S: f32 = 0.02;
+/// Decide anyway past this delay, the time to lock on the lowest note.
+const LOCK_LONGEST_S: f32 = 0.066;
 
 /// Low-latency monophonic pitch tracker, cheap enough for the audio thread.
 pub struct PitchTracker {
@@ -294,6 +318,16 @@ pub struct PitchTracker {
     valley: f32,
     /// Seconds since the last attack.
     since_attack: f32,
+    /// Latest levels, oldest first, to measure how fast they rise.
+    recent_levels: [f32; 2 * PLUCK_HOPS],
+    /// Seconds since the level last rose sharply.
+    since_rise: f32,
+    /// Sharp rise that counts as a pluck; `None` ignores repeated notes.
+    repeat_ratio: Option<f32>,
+    /// Seconds since a pluck over a held note, until it is explained.
+    pending_attack: Option<f32>,
+    /// The held note has been played again.
+    repeated: bool,
     /// Seconds without any clear pitch.
     unclear_for: f32,
     /// Seconds during which another pitch was refused.
@@ -334,6 +368,11 @@ impl PitchTracker {
             peak: 0.0,
             valley: 0.0,
             since_attack: 0.0,
+            recent_levels: [0.0; 2 * PLUCK_HOPS],
+            since_rise: 0.0,
+            repeat_ratio: None,
+            pending_attack: None,
+            repeated: false,
             unclear_for: 0.0,
             refused_for: 0.0,
             over: false,
@@ -343,23 +382,37 @@ impl PitchTracker {
     }
 
     pub fn reset(&mut self) {
+        // In place: this runs on the audio thread, which must not allocate.
         self.history.fill(0.0);
         self.anti_alias.iter_mut().for_each(|(filter, _)| *filter = Svf::default());
-        self.forget_note();
-    }
-
-    /// Drops the tracked note, e.g. when a new note starts after a silence.
-    pub fn forget_note(&mut self) {
-        self.current = None;
-        self.confirmations = 0;
+        self.end_note();
+        self.over = false;
+        self.level = 0.0;
         self.peak = 0.0;
         self.valley = 0.0;
+        self.average_power = 0.0;
         self.since_attack = 0.0;
+        self.recent_levels = [0.0; 2 * PLUCK_HOPS];
+        self.since_rise = 0.0;
         self.unclear_for = 0.0;
         self.refused_for = 0.0;
-        self.over = false;
-        self.average_power = 0.0;
         self.mixed_found = false;
+    }
+
+    /// Call when the level becomes audible: forgets the hum heard until then.
+    pub fn begin_note(&mut self) {
+        self.end_note();
+        self.over = self.since_attack > ATTACK_S;
+    }
+
+    /// Ends the tracked note. Only a new pluck can start another one, not what
+    /// is left ringing or humming behind it.
+    pub fn end_note(&mut self) {
+        self.over = true;
+        self.current = None;
+        self.confirmations = 0;
+        self.pending_attack = None;
+        self.repeated = false;
     }
 
     /// Feeds one full-rate sample; returns the note currently held, in Hz.
@@ -412,19 +465,84 @@ impl PitchTracker {
                 self.mixed_found = self.current != before;
             }
         }
+        self.explain_attack(elapsed);
+    }
+
+    /// Looks for a string being plucked, and notes it when a note is held.
+    fn detect_pluck(&mut self, elapsed: f32) -> bool {
+        // Whole periods of the held note: cutting one in the middle would make
+        // the level of a steady note wobble.
+        let rate = self.sample_rate / self.decimation as f32;
+        let length = self.current.map_or(self.window, |freq| {
+            let period = rate / freq;
+            let periods = (self.window as f32 / period).floor().max(1.0);
+            ((periods * period).round() as usize).min(self.len)
+        });
+        let end = self.write_pos + self.len;
+        let level = rms(&self.history[end - length..end]);
+
+        let (before, during) = self.recent_levels.split_at(PLUCK_HOPS);
+        let lowest = during.iter().copied().fold(f32::INFINITY, f32::min);
+        let steady = lowest <= before[0] * PLUCK_STEADY_RATIO;
+        self.recent_levels.rotate_left(1);
+        self.recent_levels[2 * PLUCK_HOPS - 1] = level;
+
+        self.since_rise += elapsed;
+        let significant = level - lowest > self.peak * SIGNIFICANT;
+        let first = self.since_rise > PLUCK_GAP_S;
+        if significant && self.repeat_ratio.is_some_and(|ratio| level > lowest * ratio) {
+            // Only the start of the rise counts, however long it lasts.
+            if steady && first && self.current.is_some() && !self.over {
+                self.pending_attack = Some(0.0);
+            }
+            self.since_rise = 0.0;
+        }
+        significant && steady && first && level > lowest * ATTACK_RATIO
+    }
+
+    /// 0 = never detect repeated notes, 1 = on the slightest pluck.
+    pub fn set_repeat_sensitivity(&mut self, sensitivity: f32) {
+        let distance = 1.0 - sensitivity;
+        self.repeat_ratio = (sensitivity > 0.0).then_some(1.2 + 1.2 * distance * distance);
+    }
+
+    /// Decides whether the last attack repeats the held note. A new note
+    /// clears `pending_attack` before this has to choose.
+    fn explain_attack(&mut self, elapsed: f32) {
+        let (Some(held), Some(age)) = (self.current, &mut self.pending_attack) else {
+            self.pending_attack = None;
+            return;
+        };
+        *age += elapsed;
+        // While the pitch is unclear, a lower note may still be coming.
+        let settled = self.unclear_for == 0.0
+            && self.confirmations == 0
+            && *age >= LOCK_FIXED_S + LOCK_PERIODS / held;
+        if settled || *age >= LOCK_LONGEST_S {
+            self.pending_attack = None;
+            self.repeated = true;
+        }
+    }
+
+    /// True once each time the held note is played again.
+    pub fn take_repeated(&mut self) -> bool {
+        std::mem::take(&mut self.repeated)
     }
 
     /// Tracks the level of the analyzed signal, to tell attacks from tails.
     fn follow_level(&mut self, elapsed: f32) {
         let end = self.write_pos + self.len;
-        let recent = &self.history[end - self.window..end];
-        let level = (recent.iter().map(|x| x * x).sum::<f32>() / recent.len() as f32).sqrt();
+        let level = rms(&self.history[end - self.window..end]);
 
         self.since_attack += elapsed;
         let faded = self.over || level < self.peak * FADED;
-        let emerges = !faded || level > self.average_power.sqrt() * EMERGE_RATIO;
+        let emerges = level - self.valley > self.peak * SIGNIFICANT
+            && (!faded || level > self.average_power.sqrt() * EMERGE_RATIO);
         self.average_power += (level * level - self.average_power) * (elapsed / AVERAGE_S);
-        if level > self.valley * ATTACK_RATIO && emerges {
+        // A sharp rise is an attack even if the average is still high from a
+        // louder note.
+        let plucked = self.detect_pluck(elapsed);
+        if plucked || (level > self.valley * ATTACK_RATIO && emerges) {
             self.since_attack = 0.0;
             self.mixed_found = false;
             // Rearm, so that one attack is only counted once.
@@ -535,26 +653,39 @@ impl PitchTracker {
             self.confirmations = 0;
             self.refused_for += elapsed;
             if self.refused_for >= OVER_S {
-                self.over = true;
-                self.current = None;
+                self.end_note();
             }
             return;
         }
 
-        if self.confirmations > 0 && same_note(freq, self.candidate) {
+        let plucked = self.current.is_none() || self.since_attack < ATTACK_S;
+        let (required, tolerance) = if plucked {
+            (required, SAME_NOTE_SEMITONES)
+        } else {
+            (required.max(UNPLUCKED_CONFIRMATIONS), STEADY_SEMITONES)
+        };
+        if self.confirmations > 0 && semitones(freq, self.candidate) < tolerance {
             self.confirmations += 1;
+            // Compare a steady note with its start, to notice a slow drift.
+            if plucked {
+                self.candidate = freq;
+            }
         } else {
             self.confirmations = 1;
+            self.candidate = freq;
         }
-        self.candidate = freq;
         if self.confirmations >= required {
             self.current = Some(freq);
             self.anchor = freq;
+            self.pending_attack = None;
             self.confirmations = 0;
             self.refused_for = 0.0;
-            self.peak = self.level;
         }
     }
+}
+
+fn rms(x: &[f32]) -> f32 {
+    (x.iter().map(|x| x * x).sum::<f32>() / x.len() as f32).sqrt()
 }
 
 /// Distance between two frequencies.
