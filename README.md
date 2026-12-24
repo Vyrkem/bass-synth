@@ -1,0 +1,78 @@
+# Bass Synth
+
+Play a mono synth with a bass guitar. An audio plugin (CLAP and VST3) that
+follows the note you play, down to the low B of a 5-string, and drives two
+oscillators, a filter, effects and a modulation matrix. It can also send what
+you play to other instruments as MIDI.
+
+It is an effect, not an instrument: put it on the track of your bass, before
+any other effect.
+
+## Install
+
+There are no prebuilt binaries. You need [Rust](https://rustup.rs). On Linux,
+building also needs the development packages of X11, XCB and OpenGL.
+
+```sh
+cargo build --release
+cp --remove-destination target/release/libbass_synth.so ~/.clap/bass-synth.clap
+```
+
+Then rescan the plugins in your DAW. The plugin is developed on Linux with
+Bitwig Studio; other systems and hosts are untested.
+
+To try it without a DAW:
+
+```sh
+cargo run --release --features standalone
+```
+
+To apply a preset to a recording of your bass:
+
+```sh
+cargo run --release --bin render -- in.wav out.wav "Reese"
+```
+
+## First settings
+
+1. Play hard and turn **Sensitivity** until the input meter comes close to the
+   right without staying there.
+2. Stop playing. If a note is still shown, raise **Gate**.
+3. Pick a preset.
+
+The tracker follows one note at a time, like an octaver pedal: mute each string
+before the next one. In the GLOBAL tab, **Tolerant** forgives more, **Fast**
+answers sooner. Expect 25 to 60 ms before a note is found, low notes being the
+slowest.
+
+## Sound
+
+- **OSC**: two oscillators with unison, FM from B to A, sub, noise, filter.
+- **FX**: three-band distortion that leaves the lows clean, chorus.
+- **Modulation**: envelope follower, ADSR, two LFOs and the note. Drag a source
+  onto a knob, or right-click the knob.
+- **Presets**: **Save** keeps yours as JSON files, on Linux in
+  `~/.local/share/bass-synth/presets/`.
+
+The second output, **Dry**, carries the untouched bass.
+
+## MIDI
+
+In the GLOBAL tab, turn on **MIDI out** and route the notes of the plugin to
+another instrument. In Bitwig, add a Note Receiver before that instrument and
+choose the bass track as its source. **Bends** sends slides as pitch bend: set
+the other instrument to a range of 2 semitones.
+
+## Code
+
+The engine (`dsp`, `synth`, `modulation`, `effects`, `midi`, `presets`) does not
+depend on the plugin framework, [nih-plug](https://github.com/robbert-vdh/nih-plug).
+It neither allocates nor locks on the audio thread.
+
+```sh
+cargo test --release --lib
+```
+
+## License
+
+GPL-3.0-or-later. The VST3 bindings used by nih-plug are GPLv3.

@@ -2,6 +2,8 @@
 name = "bass-synth"
 version = "0.1.0"
 edition = "2024"
+description = "Play a mono synth with a bass guitar (CLAP + VST3 plugin)"
+license = "GPL-3.0-or-later"
 default-run = "standalone"
 
 [lib]
