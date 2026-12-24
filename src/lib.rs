@@ -1,30 +1,34 @@
 //! Bass Synth — play a mono synth with a bass guitar (CLAP + VST3).
 //!
-//! bass ─┬─ pitch tracker ──── oscillators ─ low-pass ─ VCA ─┬─ out
-//!       ├─ envelope follower ────────────────┴──────────┘   │
-//!       ├─ dry level ───────────────────────────────────────┘
-//!       └─ untouched ───────────────────────────────────────── "Dry" out
+//! bass ─┬─ pitch tracker ─── osc A (FM by B), B, sub, noise ─ drive ─ filter ─ VCA ─┬─ mix
+//!       ├─ envelope follower ─ modulation matrix (with 2 LFOs) ─┴───────┴───────┘   │
+//!       ├─ dry level ───────────────────────────────────────────────────────────────┘
+//!       ├─ untouched ─────────────────────────────────────────────────────────── "Dry" out
+//!       └─ note converter ─────────────────────────────────────────────────────── MIDI out
 //!
 //! Everything runs on the audio thread, without allocation or locking.
 
 pub mod dsp;
+pub mod midi;
+pub mod modulation;
 mod params;
 pub mod presets;
 pub mod synth;
 mod ui;
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use nih_plug::prelude::*;
 
 use crate::params::{SynthParams, SynthStatus};
-use crate::synth::BassSynth;
+use crate::midi::{BEND_RANGE_SEMITONES, Event, MidiConverter};
+use crate::synth::{BassSynth, CONTROL_INTERVAL};
 
 struct BassSynthPlugin {
     params: Arc<SynthParams>,
     status: Arc<SynthStatus>,
     synth: BassSynth,
+    midi: MidiConverter,
 }
 
 impl Default for BassSynthPlugin {
@@ -33,6 +37,7 @@ impl Default for BassSynthPlugin {
             params: Arc::default(),
             status: Arc::default(),
             synth: BassSynth::new(48_000.0),
+            midi: MidiConverter::new(48_000.0),
         }
     }
 }
@@ -71,6 +76,9 @@ impl Plugin for BassSynthPlugin {
         layout(MONO, &[]),
     ];
 
+    // Notes and pitch bends, for the "MIDI out" mode.
+    const MIDI_OUTPUT: MidiConfig = MidiConfig::MidiCCs;
+
     type SysExMessage = ();
     type BackgroundTask = ();
 
@@ -89,18 +97,20 @@ impl Plugin for BassSynthPlugin {
         _context: &mut impl InitContext<Self>,
     ) -> bool {
         self.synth = BassSynth::new(buffer_config.sample_rate);
+        self.midi = MidiConverter::new(buffer_config.sample_rate);
         true
     }
 
     fn reset(&mut self) {
         self.synth.reset();
+        self.midi.reset();
     }
 
     fn process(
         &mut self,
         buffer: &mut Buffer,
         aux: &mut AuxiliaryBuffers,
-        _context: &mut impl ProcessContext<Self>,
+        context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
         // Untouched bass on the separate output, before the mix overwrites it.
         // Not affected by the "Dry level" knob, which only sets the main mix.
@@ -110,21 +120,57 @@ impl Plugin for BassSynthPlugin {
             }
         }
 
-        for mut frame in buffer.iter_samples() {
-            let input = frame.iter_mut().map(|s| *s).sum::<f32>() / frame.len() as f32;
-            let settings = self.params.next_settings();
-            let wet = self.synth.process(input, &settings) * self.params.synth_level.smoothed.next();
-            let dry = self.params.dry_level.smoothed.next();
-            for sample in frame {
-                *sample = *sample * dry + wet;
+        let tempo = context.transport().tempo.unwrap_or(120.0) as f32;
+        let bends = self.params.midi_bend.value();
+        let mut settings = self.params.next_settings(0, tempo);
+        for (i, mut frame) in buffer.iter_samples().enumerate() {
+            if i % CONTROL_INTERVAL == 0 {
+                settings = self.params.next_settings(CONTROL_INTERVAL as u32, tempo);
             }
+
+            let input = frame.iter_mut().map(|s| *s).sum::<f32>() / frame.len() as f32;
+            let mut wet = self.synth.process(input, &settings);
+            if frame.len() == 1 {
+                wet[0] = 0.5 * (wet[0] + wet[1]);
+            }
+            let wet_level = self.params.synth_level.smoothed.next();
+            let dry_level = self.params.dry_level.smoothed.next();
+            for (sample, wet) in frame.into_iter().zip(wet) {
+                *sample = *sample * dry_level + wet * wet_level;
+            }
+
+            let note = self.synth.playing_note().filter(|_| self.params.midi_out.value());
+            self.midi.process(note, self.synth.level(), bends, |event| {
+                context.send_event(note_event(event, i as u32));
+            });
         }
 
-        let note = self.synth.playing_note().map_or(i32::MIN, |n| n.round() as i32);
-        self.status.midi_note.store(note, Ordering::Relaxed);
-        self.status.level.store(self.synth.level(), Ordering::Relaxed);
+        self.status.publish(&self.synth);
         ProcessStatus::Normal
     }
+}
+
+fn note_event(event: Event, timing: u32) -> NoteEvent<()> {
+    match event {
+        Event::On { note, velocity } => {
+            NoteEvent::NoteOn { timing, voice_id: None, channel: 0, note, velocity }
+        }
+        Event::Off { note } => {
+            NoteEvent::NoteOff { timing, voice_id: None, channel: 0, note, velocity: 0.0 }
+        }
+        // nih-plug expects 0..=1, with 0.5 for no bend.
+        Event::Bend(semitones) => NoteEvent::MidiPitchBend {
+            timing,
+            channel: 0,
+            value: (0.5 + 0.5 * semitones / BEND_RANGE_SEMITONES).clamp(0.0, 1.0),
+        },
+    }
+}
+
+/// Runs the plugin in its own window. Needs the `standalone` feature.
+#[cfg(feature = "standalone")]
+pub fn run_standalone() {
+    nih_export_standalone::<BassSynthPlugin>();
 }
 
 impl ClapPlugin for BassSynthPlugin {

@@ -1,16 +1,49 @@
 //! The synth voice: turns a bass signal into a synth signal.
-//! Independent from nih-plug so it can be tested and rendered offline.
+//! Independent from nih-plug so it can be tested, rendered offline, or
+//! ported to other hardware.
 
-use crate::dsp::{EnvelopeFollower, Lowpass, Oscillator, PitchTracker, Shape};
+use crate::dsp::{
+    EnvelopeFollower, FilterMode, PitchTracker, Shape, Svf, SvfCoeffs, UnisonOscillator,
+};
+use crate::modulation::{
+    DESTINATION_COUNT, Destination, Lfo, LfoShape, Noise, SLOT_COUNT, SOURCE_COUNT, Slot, Source,
+};
+
+/// Envelopes, LFOs and modulations are updated once per this many samples.
+pub const CONTROL_INTERVAL: usize = 8;
 
 /// The gate closes at this fraction of its opening threshold, so that a
 /// decaying note does not make it chatter.
 const GATE_HYSTERESIS: f32 = 0.5;
 const GATE_ATTACK_S: f32 = 0.002;
 const GATE_RELEASE_S: f32 = 0.030;
+/// Below this the voice is inaudible and is not computed.
+const GATE_SILENT: f32 = 1e-5;
+/// A pitch jump larger than this counts as a new note, not as a bend.
+const NEW_NOTE_SEMITONES: f32 = 0.6;
 
-/// Snapshot of all the sound settings, for one sample.
-/// `Default` is also the source of the plugin parameters' default values.
+#[derive(Clone, Copy, Debug)]
+pub struct OscSettings {
+    pub shape: Shape,
+    pub octave: i32,
+    pub semitones: i32,
+    pub fine_cents: f32,
+    pub unison: usize,
+    pub detune_cents: f32,
+    pub width: f32,
+    pub level: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct LfoSettings {
+    pub shape: LfoShape,
+    pub rate_hz: f32,
+    /// Restart the cycle on each new note.
+    pub retrigger: bool,
+}
+
+/// Snapshot of all the sound settings.
+/// `DEFAULT` is also the source of the plugin parameters' default values.
 #[derive(Clone, Copy, Debug)]
 pub struct Settings {
     /// Linear gain applied before the detection.
@@ -20,13 +53,29 @@ pub struct Settings {
     pub glide_s: f32,
     /// Snap to the nearest semitone (loses bends and vibrato).
     pub snap: bool,
-    pub shape: Shape,
-    pub octave: i32,
-    pub detune_cents: f32,
+
+    pub osc_a: OscSettings,
+    pub osc_b: OscSettings,
+    /// Phase modulation of oscillator A by oscillator B, whatever B's level.
+    pub fm: f32,
     pub sub: f32,
+    pub sub_octave: i32,
+    /// Sub bypasses drive and filter, and stays clean and mono.
+    pub sub_direct: bool,
+    pub noise: f32,
+
+    pub drive: f32,
+    pub filter_mode: FilterMode,
     pub cutoff_hz: f32,
     pub resonance: f32,
     pub env_amount: f32,
+
+    /// Extra attack and release of the envelope used as a modulation source.
+    pub env_attack_s: f32,
+    pub env_release_s: f32,
+    pub lfos: [LfoSettings; 2],
+    pub mods: [Slot; SLOT_COUNT],
+
     /// 0 = constant level, 1 = follows the playing.
     pub dynamics: f32,
 }
@@ -37,13 +86,43 @@ impl Settings {
         gate: 0.03,
         glide_s: 0.01,
         snap: false,
-        shape: Shape::Saw,
-        octave: 0,
-        detune_cents: 8.0,
+        osc_a: OscSettings {
+            shape: Shape::Saw,
+            octave: 0,
+            semitones: 0,
+            fine_cents: 0.0,
+            unison: 2,
+            detune_cents: 8.0,
+            width: 0.0,
+            level: 1.0,
+        },
+        osc_b: OscSettings {
+            shape: Shape::Saw,
+            octave: 0,
+            semitones: 0,
+            fine_cents: 0.0,
+            unison: 1,
+            detune_cents: 10.0,
+            width: 0.0,
+            level: 0.0,
+        },
+        fm: 0.0,
         sub: 0.4,
+        sub_octave: -1,
+        sub_direct: false,
+        noise: 0.0,
+        drive: 0.0,
+        filter_mode: FilterMode::Lowpass,
         cutoff_hz: 250.0,
         resonance: 0.4,
         env_amount: 0.6,
+        env_attack_s: 0.0,
+        env_release_s: 0.0,
+        lfos: [
+            LfoSettings { shape: LfoShape::Sine, rate_hz: 1.0, retrigger: false },
+            LfoSettings { shape: LfoShape::Triangle, rate_hz: 0.3, retrigger: false },
+        ],
+        mods: [Slot::EMPTY; SLOT_COUNT],
         dynamics: 0.7,
     };
 }
@@ -64,20 +143,62 @@ fn filter_cutoff(base_hz: f32, env: f32, amount: f32) -> f32 {
     base_hz * (RANGE_OCTAVES * amount * env).exp2()
 }
 
+/// `amount` 0 is exactly clean.
+fn drive(x: f32, amount: f32) -> f32 {
+    let gain = 1.0 + 24.0 * amount * amount;
+    let driven = (x * gain).tanh() * 0.7;
+    x + (driven - x) * (4.0 * amount).min(1.0)
+}
+
+fn midi_to_hz(note: f32) -> f32 {
+    440.0 * ((note - 69.0) / 12.0).exp2()
+}
+
+/// Fraction of the way to go in `dt` for a one-pole of the given time.
+fn approach(dt: f32, time_s: f32) -> f32 {
+    if time_s > 0.0 { 1.0 - (-dt / time_s).exp() } else { 1.0 }
+}
+
+/// Values computed at control rate and used for the following samples.
+struct Controls {
+    level_a: f32,
+    level_b: f32,
+    fm: f32,
+    sub: f32,
+    noise: f32,
+    drive: f32,
+    filter: SvfCoeffs,
+    volume: f32,
+}
+
 pub struct BassSynth {
     sample_rate: f32,
     tracker: PitchTracker,
     follower: EnvelopeFollower,
-    osc_a: Oscillator,
-    osc_b: Oscillator,
-    osc_sub: Oscillator,
-    filter: Lowpass,
+    osc_a: UnisonOscillator,
+    osc_b: UnisonOscillator,
+    osc_sub: UnisonOscillator,
+    noise: Noise,
+    filters: [Svf; 2],
+    lfos: [Lfo; 2],
 
     gate_open: bool,
     gate_gain: f32,
-    /// Current pitch in MIDI notes, after glide. `None` until the first note.
-    pitch: Option<f32>,
+    /// Pitch being played, in MIDI notes. `None` until the first note.
+    target_pitch: Option<f32>,
+    /// The same after glide.
+    pitch: f32,
+    tracking: bool,
+    new_note: bool,
+    /// The next pitch comes out of a silence: do not glide to it.
+    skip_glide: bool,
+
     env: f32,
+    mod_env: f32,
+    sources: [f32; SOURCE_COUNT],
+    cutoff_hz: f32,
+    controls: Controls,
+    control_count: usize,
 }
 
 impl BassSynth {
@@ -86,33 +207,55 @@ impl BassSynth {
             sample_rate,
             tracker: PitchTracker::new(sample_rate),
             follower: EnvelopeFollower::new(sample_rate),
-            osc_a: Oscillator::default(),
-            osc_b: Oscillator::default(),
-            osc_sub: Oscillator::default(),
-            filter: Lowpass::default(),
+            osc_a: UnisonOscillator::new(),
+            osc_b: UnisonOscillator::new(),
+            osc_sub: UnisonOscillator::new(),
+            noise: Noise::new(0x1234_5678),
+            filters: Default::default(),
+            lfos: [Lfo::new(0x9E37_79B9), Lfo::new(0x7F4A_7C15)],
             gate_open: false,
             gate_gain: 0.0,
-            pitch: None,
+            target_pitch: None,
+            pitch: 0.0,
+            tracking: false,
+            new_note: false,
+            skip_glide: true,
             env: 0.0,
+            mod_env: 0.0,
+            sources: [0.0; SOURCE_COUNT],
+            cutoff_hz: 0.0,
+            controls: Controls {
+                level_a: 0.0,
+                level_b: 0.0,
+                fm: 0.0,
+                sub: 0.0,
+                noise: 0.0,
+                drive: 0.0,
+                filter: SvfCoeffs::new(1000.0, 0.707, sample_rate),
+                volume: 0.0,
+            },
+            control_count: 0,
         }
     }
 
     pub fn reset(&mut self) {
         self.tracker.reset();
         self.follower.reset();
-        self.osc_a.reset();
-        self.osc_b.reset();
-        self.osc_sub.reset();
-        self.filter.reset();
+        self.filters = Default::default();
         self.gate_open = false;
         self.gate_gain = 0.0;
-        self.pitch = None;
+        self.target_pitch = None;
+        self.tracking = false;
+        self.new_note = false;
+        self.skip_glide = true;
         self.env = 0.0;
+        self.mod_env = 0.0;
+        self.control_count = 0;
     }
 
     /// Pitch being played in MIDI notes, or `None` when silent.
     pub fn playing_note(&self) -> Option<f32> {
-        self.pitch.filter(|_| self.gate_open)
+        self.target_pitch.filter(|_| self.tracking)
     }
 
     /// Input level after sensitivity, 0..=1.
@@ -120,7 +263,22 @@ impl BassSynth {
         self.env
     }
 
-    pub fn process(&mut self, input: f32, s: &Settings) -> f32 {
+    /// Current value of each modulation source, indexed by `Source`.
+    pub fn sources(&self) -> &[f32; SOURCE_COUNT] {
+        &self.sources
+    }
+
+    pub fn lfo_phases(&self) -> [f32; 2] {
+        [self.lfos[0].phase(), self.lfos[1].phase()]
+    }
+
+    /// Filter cutoff after all modulations.
+    pub fn cutoff_hz(&self) -> f32 {
+        self.cutoff_hz
+    }
+
+    /// Takes one mono sample of bass, returns one stereo sample of synth.
+    pub fn process(&mut self, input: f32, s: &Settings) -> [f32; 2] {
         // A single NaN would otherwise stay in the filters forever.
         let input = if input.is_finite() { input * s.sensitivity } else { 0.0 };
 
@@ -138,48 +296,154 @@ impl BassSynth {
             if s.snap {
                 target = target.round();
             }
-            self.pitch = Some(match self.pitch {
-                // Glide between linked notes only, not out of a silence.
-                Some(p) if self.gate_gain > 0.01 && s.glide_s > 0.0 => {
-                    p + (target - p) * (1.0 - (-1.0 / (s.glide_s * self.sample_rate)).exp())
-                }
-                _ => target,
-            });
+            let jumped = self
+                .target_pitch
+                .is_none_or(|old| (target - old).abs() > NEW_NOTE_SEMITONES);
+            if !self.tracking || jumped {
+                self.new_note = true;
+                self.skip_glide |= self.gate_gain < 0.01;
+            }
+            self.target_pitch = Some(target);
         }
+        self.tracking = tracked.is_some();
+
+        if self.control_count == 0 {
+            self.update_controls(s);
+        }
+        self.control_count = (self.control_count + 1) % CONTROL_INTERVAL;
 
         // Stay silent until the pitch is known rather than play a wrong note.
-        let (gate_target, gate_time) = if tracked.is_some() {
+        let (gate_target, gate_time) = if self.tracking {
             (1.0, GATE_ATTACK_S)
         } else {
             (0.0, GATE_RELEASE_S)
         };
         self.gate_gain += (gate_target - self.gate_gain) / (gate_time * self.sample_rate);
+        if self.gate_gain < GATE_SILENT || self.target_pitch.is_none() {
+            return [0.0; 2];
+        }
+        self.voice(s)
+    }
 
-        let Some(pitch) = self.pitch else { return 0.0 };
-        let note = pitch + 12.0 * s.octave as f32;
-        let hz = |semitones: f32| 440.0 * ((semitones - 69.0) / 12.0).exp2();
-        let spread = s.detune_cents / 200.0;
+    fn update_controls(&mut self, s: &Settings) {
+        let dt = CONTROL_INTERVAL as f32 / self.sample_rate;
 
-        let a = self.osc_a.process(hz(note - spread), s.shape, self.sample_rate);
-        let b = self.osc_b.process(hz(note + spread), s.shape, self.sample_rate);
-        let sub = self.osc_sub.process(hz(note - 12.0), Shape::Sine, self.sample_rate);
-        let mix = 0.35 * (a + b) + 0.7 * s.sub * sub;
+        let time = if self.env > self.mod_env { s.env_attack_s } else { s.env_release_s };
+        self.mod_env += (self.env - self.mod_env) * approach(dt, time);
 
-        let cutoff = filter_cutoff(s.cutoff_hz, self.env, s.env_amount);
-        let q = 0.707 * (4.0 * s.resonance).exp2();
-        let filtered = self.filter.process(mix, cutoff, q, self.sample_rate);
+        if let Some(target) = self.target_pitch {
+            let step = if self.skip_glide { 1.0 } else { approach(dt, s.glide_s) };
+            self.skip_glide = false;
+            self.pitch += (target - self.pitch) * step;
+        }
+        if std::mem::take(&mut self.new_note) {
+            for (lfo, settings) in self.lfos.iter_mut().zip(&s.lfos) {
+                if settings.retrigger {
+                    lfo.retrigger();
+                }
+            }
+        }
 
-        // tanh tames the resonance peaks and adds a little warmth.
-        (filtered * self.env.powf(s.dynamics) * self.gate_gain).tanh()
+        // The LFOs still see the previous sources, so that they can modulate
+        // each other's rate.
+        let rate_1 = self.modulated(s, Destination::Lfo1Rate, s.lfos[0].rate_hz);
+        let rate_2 = self.modulated(s, Destination::Lfo2Rate, s.lfos[1].rate_hz);
+        self.sources[Source::Envelope as usize] = self.mod_env;
+        self.sources[Source::Lfo1 as usize] = self.lfos[0].process(s.lfos[0].shape, rate_1, dt);
+        self.sources[Source::Lfo2 as usize] = self.lfos[1].process(s.lfos[1].shape, rate_2, dt);
+        self.sources[Source::Note as usize] = ((self.pitch - 38.0) / 24.0).clamp(-1.0, 1.0);
+
+        let mut sums = [0.0; DESTINATION_COUNT];
+        for slot in &s.mods {
+            sums[slot.destination as usize] += slot.amount * self.sources[slot.source as usize];
+        }
+        let m = |destination: Destination, base: f32| {
+            destination.apply(base, sums[destination as usize])
+        };
+
+        let pitch = m(Destination::Pitch, self.pitch);
+        let osc_pitch =
+            |o: &OscSettings| pitch + (12 * o.octave + o.semitones) as f32 + o.fine_cents / 100.0;
+        let (a, b) = (&s.osc_a, &s.osc_b);
+        self.osc_a.configure(
+            midi_to_hz(osc_pitch(a)),
+            a.unison,
+            m(Destination::DetuneA, a.detune_cents),
+            a.width,
+            self.sample_rate,
+        );
+        self.osc_b.configure(
+            midi_to_hz(m(Destination::PitchB, osc_pitch(b))),
+            b.unison,
+            m(Destination::DetuneB, b.detune_cents),
+            b.width,
+            self.sample_rate,
+        );
+        // Without its own transposition the sub follows oscillator A.
+        let sub_pitch = pitch + (12 * (a.octave + s.sub_octave)) as f32;
+        self.osc_sub.configure(midi_to_hz(sub_pitch), 1, 0.0, 0.0, self.sample_rate);
+
+        self.cutoff_hz =
+            filter_cutoff(m(Destination::Cutoff, s.cutoff_hz), self.mod_env, s.env_amount)
+                .clamp(20.0, 20_000.0);
+        let q = 0.707 * (4.0 * m(Destination::Resonance, s.resonance)).exp2();
+        self.controls = Controls {
+            level_a: m(Destination::LevelA, a.level),
+            level_b: m(Destination::LevelB, b.level),
+            fm: m(Destination::Fm, s.fm),
+            sub: m(Destination::Sub, s.sub),
+            noise: m(Destination::Noise, s.noise),
+            drive: m(Destination::Drive, s.drive),
+            filter: SvfCoeffs::new(self.cutoff_hz, q, self.sample_rate),
+            volume: m(Destination::Volume, self.env.powf(s.dynamics)),
+        };
+    }
+
+    fn modulated(&self, s: &Settings, destination: Destination, base: f32) -> f32 {
+        let sum = s
+            .mods
+            .iter()
+            .filter(|slot| slot.destination == destination)
+            .map(|slot| slot.amount * self.sources[slot.source as usize])
+            .sum();
+        destination.apply(base, sum)
+    }
+
+    fn voice(&mut self, s: &Settings) -> [f32; 2] {
+        let c = &self.controls;
+
+        let b = if c.level_b > 0.0 || c.fm > 0.0 {
+            self.osc_b.process(s.osc_b.shape, 0.0)
+        } else {
+            [0.0; 2]
+        };
+        // Squared for finer control at low depths; up to one full cycle.
+        let phase_mod = 0.5 * (b[0] + b[1]) * c.fm * c.fm;
+        let a = self.osc_a.process(s.osc_a.shape, phase_mod);
+        let sub = 0.7 * c.sub * self.osc_sub.process(Shape::Sine, 0.0)[0];
+        let noise = 0.3 * c.noise * self.noise.next();
+        let (filtered_sub, direct_sub) = if s.sub_direct { (0.0, sub) } else { (sub, 0.0) };
+
+        std::array::from_fn(|ch| {
+            let mix = 0.5 * (c.level_a * a[ch] + c.level_b * b[ch]) + noise + filtered_sub;
+            let driven = drive(mix, c.drive);
+            let filtered = self.filters[ch].process(driven, &c.filter, s.filter_mode);
+            // tanh tames the resonance peaks and adds a little warmth.
+            ((filtered + direct_sub) * c.volume * self.gate_gain).tanh()
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use nih_plug::prelude::Enum;
+
     use super::*;
+    use crate::midi::{Event, MidiConverter};
+    use crate::modulation::DESTINATION_COUNT;
 
     const SR: f32 = 48_000.0;
-    const TARGET_DB: f32 = -16.3;
+    const TARGET_DB: f32 = -17.0;
 
     /// Rough plucked string: decaying harmonics, brighter at the attack.
     fn pluck(freq: f32, seconds: f32, sr: f32) -> Vec<f32> {
@@ -201,18 +465,21 @@ mod tests {
     #[test]
     fn presets_have_matched_loudness() {
         for preset in crate::presets::PRESETS {
-            // Average over the open strings, each note played for 0.5 s.
+            // Average over the open strings, long enough for slow beatings.
+            let mut synth = BassSynth::new(SR);
             let mut energy = 0.0;
             let mut peak = 0.0f32;
             let mut count = 0;
-            for freq in [30.87, 41.2, 55.0, 73.42, 98.0] {
-                let mut synth = BassSynth::new(SR);
+            let strings = [30.87, 41.2, 55.0, 73.42, 98.0];
+            for freq in strings.into_iter().cycle().take(60) {
                 for x in pluck(freq, 0.5, SR) {
-                    let y = synth.process(x, &preset.settings) * preset.synth_level;
-                    assert!(y.is_finite());
-                    energy += y * y;
-                    peak = peak.max(y.abs());
-                    count += 1;
+                    for y in synth.process(x, &preset.settings) {
+                        let y = y * preset.synth_level;
+                        assert!(y.is_finite());
+                        energy += y * y;
+                        peak = peak.max(y.abs());
+                        count += 1;
+                    }
                 }
             }
             let rms_db = 10.0 * (energy / count as f32).log10();
@@ -235,7 +502,7 @@ mod tests {
                 let settings = Settings { glide_s: 0.0, ..Default::default() };
                 for (i, x) in pluck(freq, 0.5, sr).into_iter().enumerate() {
                     let out = synth.process(x, &settings);
-                    assert!(out.is_finite() && out.abs() <= 1.0);
+                    assert!(out.iter().all(|y| y.is_finite() && y.abs() <= 1.0));
                     if let Some(note) = synth.playing_note() {
                         locked_at.get_or_insert(i);
                         worst = worst.max((note - midi(freq)).abs());
@@ -262,12 +529,64 @@ mod tests {
         }
     }
 
+    /// Every routing at full depth: the output must stay finite and bounded.
+    #[test]
+    fn survives_every_modulation_at_full_depth() {
+        for source in [Source::Envelope, Source::Lfo1, Source::Lfo2, Source::Note] {
+            for index in 1..DESTINATION_COUNT {
+                let destination = Destination::from_index(index);
+                for amount in [-1.0, 1.0] {
+                    let mut settings = Settings::DEFAULT;
+                    settings.osc_b.level = 1.0;
+                    settings.fm = 0.5;
+                    settings.drive = 1.0;
+                    settings.resonance = 1.0;
+                    settings.mods[0] = Slot::new(source, destination, amount);
+                    let mut synth = BassSynth::new(SR);
+                    for x in pluck(55.0, 0.2, SR) {
+                        let out = synth.process(x, &settings);
+                        assert!(
+                            out.iter().all(|y| y.is_finite() && y.abs() <= 1.0),
+                            "{source:?} > {destination:?}: {out:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A modulation must be audible, i.e. really wired to the engine.
+    #[test]
+    fn every_destination_changes_the_sound() {
+        let render = |slot| {
+            let mut settings = Settings::DEFAULT;
+            // Not at their limits, so that they can move both ways.
+            settings.osc_a.level = 0.5;
+            settings.osc_b.level = 0.5;
+            settings.osc_b.unison = 3;
+            settings.fm = 0.3;
+            // Makes both LFO rates audible.
+            settings.mods[1] = Slot::new(Source::Lfo1, Destination::Cutoff, 0.3);
+            settings.mods[2] = Slot::new(Source::Lfo2, Destination::Cutoff, 0.3);
+            settings.mods[0] = slot;
+            let mut synth = BassSynth::new(SR);
+            pluck(55.0, 0.5, SR).into_iter().map(|x| synth.process(x, &settings)[0]).collect::<Vec<_>>()
+        };
+        let reference = render(Slot::EMPTY);
+        for index in 1..DESTINATION_COUNT {
+            let destination = Destination::from_index(index);
+            let changed = render(Slot::new(Source::Envelope, destination, 0.5));
+            let difference: f32 = reference.iter().zip(&changed).map(|(a, b)| (a - b).abs()).sum();
+            assert!(difference > 1.0, "{destination:?} has no effect");
+        }
+    }
+
     #[test]
     fn silence_and_nan_produce_silence() {
         let mut synth = BassSynth::new(SR);
         for i in 0..48_000 {
             let x = if i == 100 { f32::NAN } else { 0.0 };
-            assert_eq!(synth.process(x, &Settings::default()), 0.0);
+            assert_eq!(synth.process(x, &Settings::default()), [0.0; 2]);
         }
     }
 
@@ -277,8 +596,73 @@ mod tests {
         for x in pluck(55.0, 0.5, SR) {
             synth.process(x, &Settings::default());
         }
-        let tail: Vec<f32> = (0..48_000).map(|_| synth.process(0.0, &Settings::default())).collect();
+        let tail: Vec<f32> = (0..48_000).map(|_| synth.process(0.0, &Settings::default())[0]).collect();
         assert!(tail[47_000..].iter().all(|x| x.abs() < 1e-4));
         assert!(synth.playing_note().is_none());
+    }
+
+    /// Plays `notes` one after the other, then silence; returns the events.
+    fn to_midi(signal: &[f32], bends: bool) -> Vec<Event> {
+        let mut synth = BassSynth::new(SR);
+        let mut midi = MidiConverter::new(SR);
+        let mut events = Vec::new();
+        for &x in signal.iter().chain(&[0.0; 48_000]) {
+            synth.process(x, &Settings::DEFAULT);
+            midi.process(synth.playing_note(), synth.level(), bends, |e| events.push(e));
+        }
+        events
+    }
+
+    fn started(events: &[Event]) -> Vec<u8> {
+        events
+            .iter()
+            .filter_map(|e| if let Event::On { note, .. } = e { Some(*note) } else { None })
+            .collect()
+    }
+
+    #[test]
+    fn midi_plays_each_note_once_including_repeats() {
+        // Low B, E, E again, A, A again, D.
+        let signal: Vec<f32> = [30.87, 41.2, 41.2, 55.0, 55.0, 73.42]
+            .into_iter()
+            .flat_map(|f| pluck(f, 0.5, SR))
+            .collect();
+        for bends in [false, true] {
+            let events = to_midi(&signal, bends);
+            assert_eq!(started(&events), [23, 28, 28, 33, 33, 38], "bends: {bends}");
+
+            let mut held = None;
+            for event in events {
+                match event {
+                    Event::On { note, velocity } => {
+                        assert!(held.replace(note).is_none(), "overlapping notes");
+                        assert!((0.1..=1.0).contains(&velocity));
+                    }
+                    Event::Off { note } => assert_eq!(held.take(), Some(note)),
+                    Event::Bend(_) => {}
+                }
+            }
+            assert!(held.is_none(), "stuck note");
+        }
+    }
+
+    #[test]
+    fn midi_bend_follows_a_slide_without_new_note() {
+        // A1 bent up by one and a half semitone.
+        let mut phase = 0.0f32;
+        let signal: Vec<f32> = (0..48_000)
+            .map(|i| {
+                let up = ((i as f32 - 12_000.0) / 24_000.0).clamp(0.0, 1.0);
+                phase = (phase + 55.0 * (1.5 * up / 12.0).exp2() / SR).fract();
+                0.3 * Shape::Sine.value(phase, 0.0)
+            })
+            .collect();
+        let events = to_midi(&signal, true);
+        assert_eq!(started(&events), [33]);
+        let highest = events
+            .iter()
+            .filter_map(|e| if let Event::Bend(b) = e { Some(*b) } else { None })
+            .fold(0.0, f32::max);
+        assert!((highest - 1.5).abs() < 0.1, "bent to {highest}");
     }
 }

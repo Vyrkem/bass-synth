@@ -2,9 +2,19 @@
 name = "bass-synth"
 version = "0.1.0"
 edition = "2024"
+default-run = "standalone"
 
 [lib]
 crate-type = ["cdylib", "rlib"]
+
+[features]
+# Runs in its own window, without a DAW: cargo run --release --features standalone
+standalone = ["nih_plug/standalone"]
+
+[[bin]]
+name = "standalone"
+path = "src/bin/standalone.rs"
+required-features = ["standalone"]
 
 [dependencies]
 nih_plug = { git = "https://github.com/robbert-vdh/nih-plug" }

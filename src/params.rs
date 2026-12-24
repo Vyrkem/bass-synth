@@ -1,90 +1,158 @@
 //! Parameters exposed to the host, and state shared with the UI.
 
-use std::sync::Arc;
-use std::sync::atomic::AtomicI32;
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{Arc, RwLock};
 
 use atomic_float::AtomicF32;
 use nih_plug::prelude::*;
 use nih_plug_egui::EguiState;
 
-use crate::dsp::Shape;
+use crate::dsp::{FilterMode, MAX_UNISON, Shape};
+use crate::modulation::{Destination, LfoShape, SLOT_COUNT, SOURCE_COUNT, Slot, Source};
 use crate::presets::Preset;
-use crate::synth::Settings;
+use crate::synth::{BassSynth, LfoSettings, OscSettings, Settings};
 
-#[derive(Enum, PartialEq, Eq, Debug, Clone, Copy)]
-pub enum ShapeParam {
-    #[id = "saw"]
-    Saw,
-    #[id = "square"]
-    Square,
-    #[id = "sine"]
-    Sine,
+pub const EDITOR_SIZE: (u32, u32) = (980, 650);
+
+// ─── Enums ─────────────────────────────────────────────────────────────────
+
+/// Makes engine enums usable as parameters, without nih-plug in the engine.
+/// The ids are saved in projects: never change them.
+macro_rules! param_enum {
+    ($type:ident { $($variant:ident = $id:literal, $name:literal;)* }) => {
+        impl Enum for $type {
+            fn variants() -> &'static [&'static str] {
+                &[$($name),*]
+            }
+            fn ids() -> Option<&'static [&'static str]> {
+                Some(&[$($id),*])
+            }
+            fn to_index(self) -> usize {
+                self as usize
+            }
+            fn from_index(index: usize) -> Self {
+                const ALL: &[$type] = &[$($type::$variant),*];
+                ALL.get(index).copied().unwrap_or(ALL[0])
+            }
+        }
+    };
 }
 
-impl From<ShapeParam> for Shape {
-    fn from(value: ShapeParam) -> Self {
-        match value {
-            ShapeParam::Saw => Shape::Saw,
-            ShapeParam::Square => Shape::Square,
-            ShapeParam::Sine => Shape::Sine,
-        }
+param_enum!(Shape {
+    Saw = "saw", "Saw";
+    Square = "square", "Square";
+    Triangle = "triangle", "Triangle";
+    Sine = "sine", "Sine";
+});
+
+param_enum!(FilterMode {
+    Lowpass = "lp", "Low";
+    Bandpass = "bp", "Band";
+    Highpass = "hp", "High";
+    Notch = "notch", "Notch";
+});
+
+param_enum!(LfoShape {
+    Sine = "sine", "Sine";
+    Triangle = "triangle", "Triangle";
+    Saw = "saw", "Saw";
+    Square = "square", "Square";
+    Random = "random", "Random";
+});
+
+param_enum!(Source {
+    None = "none", "-";
+    Envelope = "env", "Envelope";
+    Lfo1 = "lfo1", "LFO 1";
+    Lfo2 = "lfo2", "LFO 2";
+    Note = "note", "Note";
+});
+
+param_enum!(Destination {
+    None = "none", "-";
+    Pitch = "pitch", "Pitch";
+    PitchB = "pitch-b", "B Pitch";
+    LevelA = "level-a", "A Level";
+    DetuneA = "detune-a", "A Detune";
+    LevelB = "level-b", "B Level";
+    DetuneB = "detune-b", "B Detune";
+    Fm = "fm", "FM";
+    Sub = "sub", "Sub";
+    Noise = "noise", "Noise";
+    Drive = "drive", "Drive";
+    Cutoff = "cutoff", "Cutoff";
+    Resonance = "reso", "Resonance";
+    Lfo1Rate = "lfo1-rate", "LFO 1 Rate";
+    Lfo2Rate = "lfo2-rate", "LFO 2 Rate";
+    Volume = "volume", "Volume";
+});
+
+/// LFO rate: free, or locked to the tempo of the project.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Sync {
+    Free,
+    Bars2,
+    Bar,
+    Half,
+    Quarter,
+    QuarterTriplet,
+    Eighth,
+    EighthTriplet,
+    Sixteenth,
+}
+
+param_enum!(Sync {
+    Free = "free", "Free";
+    Bars2 = "2bar", "2 bars";
+    Bar = "1bar", "1 bar";
+    Half = "1-2", "1/2";
+    Quarter = "1-4", "1/4";
+    QuarterTriplet = "1-4t", "1/4 T";
+    Eighth = "1-8", "1/8";
+    EighthTriplet = "1-8t", "1/8 T";
+    Sixteenth = "1-16", "1/16";
+});
+
+impl Sync {
+    fn rate_hz(self, free_hz: f32, tempo: f32) -> f32 {
+        let beats = match self {
+            Sync::Free => return free_hz,
+            Sync::Bars2 => 8.0,
+            Sync::Bar => 4.0,
+            Sync::Half => 2.0,
+            Sync::Quarter => 1.0,
+            Sync::QuarterTriplet => 2.0 / 3.0,
+            Sync::Eighth => 0.5,
+            Sync::EighthTriplet => 1.0 / 3.0,
+            Sync::Sixteenth => 0.25,
+        };
+        tempo / 60.0 / beats
     }
 }
 
-impl From<Shape> for ShapeParam {
-    fn from(value: Shape) -> Self {
-        match value {
-            Shape::Saw => ShapeParam::Saw,
-            Shape::Square => ShapeParam::Square,
-            Shape::Sine => ShapeParam::Sine,
-        }
-    }
-}
+// ─── Parameter constructors ────────────────────────────────────────────────
 
-#[derive(Params)]
-pub struct SynthParams {
-    #[persist = "editor-state"]
-    pub editor_state: Arc<EguiState>,
-
-    #[id = "sens"]
-    pub sensitivity: FloatParam,
-    #[id = "gate"]
-    pub gate: FloatParam,
-    #[id = "glide"]
-    pub glide: FloatParam,
-    #[id = "snap"]
-    pub snap: BoolParam,
-
-    #[id = "shape"]
-    pub shape: EnumParam<ShapeParam>,
-    #[id = "octave"]
-    pub octave: IntParam,
-    #[id = "detune"]
-    pub detune: FloatParam,
-    #[id = "sub"]
-    pub sub: FloatParam,
-
-    #[id = "cutoff"]
-    pub cutoff: FloatParam,
-    #[id = "reso"]
-    pub resonance: FloatParam,
-    #[id = "envamt"]
-    pub env_amount: FloatParam,
-
-    #[id = "dyn"]
-    pub dynamics: FloatParam,
-    #[id = "synth"]
-    pub synth_level: FloatParam,
-    #[id = "dry"]
-    pub dry_level: FloatParam,
-}
-
-fn percent(name: &str, default: f32) -> FloatParam {
+fn percent(name: impl Into<String>, default: f32) -> FloatParam {
     FloatParam::new(name, default, FloatRange::Linear { min: 0.0, max: 1.0 })
         .with_smoother(SmoothingStyle::Linear(20.0))
         .with_unit(" %")
         .with_value_to_string(formatters::v2s_f32_percentage(0))
         .with_string_to_value(formatters::s2v_f32_percentage())
+}
+
+fn cents(name: impl Into<String>, default: f32, min: f32, max: f32) -> FloatParam {
+    FloatParam::new(name, default, FloatRange::Linear { min, max })
+        .with_smoother(SmoothingStyle::Linear(20.0))
+        .with_unit(" ct")
+        .with_step_size(0.1)
+}
+
+/// `default_s` is in seconds, the parameter in milliseconds.
+fn milliseconds(name: impl Into<String>, default_s: f32, max: f32) -> FloatParam {
+    let factor = FloatRange::skew_factor(-2.0);
+    FloatParam::new(name, default_s * 1000.0, FloatRange::Skewed { min: 0.0, max, factor })
+        .with_unit(" ms")
+        .with_step_size(0.1)
 }
 
 fn decibels(name: &str, default_gain: f32, min_db: f32, max_db: f32) -> FloatParam {
@@ -103,39 +171,274 @@ fn decibels(name: &str, default_gain: f32, min_db: f32, max_db: f32) -> FloatPar
     .with_string_to_value(formatters::s2v_f32_gain_to_db())
 }
 
+// ─── Parameter groups ──────────────────────────────────────────────────────
+
+#[derive(Params)]
+pub struct OscParams {
+    #[id = "shape"]
+    pub shape: EnumParam<Shape>,
+    #[id = "octave"]
+    pub octave: IntParam,
+    #[id = "semi"]
+    pub semitones: IntParam,
+    #[id = "fine"]
+    pub fine: FloatParam,
+    #[id = "unison"]
+    pub unison: IntParam,
+    #[id = "detune"]
+    pub detune: FloatParam,
+    #[id = "width"]
+    pub width: FloatParam,
+    #[id = "level"]
+    pub level: FloatParam,
+}
+
+impl OscParams {
+    fn new(osc: &str, d: &OscSettings) -> Self {
+        let name = |param: &str| format!("{osc} {param}");
+        Self {
+            shape: EnumParam::new(name("Shape"), d.shape),
+            octave: IntParam::new(name("Octave"), d.octave, IntRange::Linear { min: -2, max: 3 }),
+            semitones: IntParam::new(
+                name("Semitones"),
+                d.semitones,
+                IntRange::Linear { min: -12, max: 12 },
+            ),
+            fine: cents(name("Fine"), d.fine_cents, -50.0, 50.0),
+            unison: IntParam::new(
+                name("Unison"),
+                d.unison as i32,
+                IntRange::Linear { min: 1, max: MAX_UNISON as i32 },
+            ),
+            detune: cents(name("Detune"), d.detune_cents, 0.0, 50.0),
+            width: percent(name("Width"), d.width),
+            level: percent(name("Level"), d.level),
+        }
+    }
+
+    fn next(&self, steps: u32) -> OscSettings {
+        OscSettings {
+            shape: self.shape.value(),
+            octave: self.octave.value(),
+            semitones: self.semitones.value(),
+            fine_cents: self.fine.smoothed.next_step(steps),
+            unison: self.unison.value() as usize,
+            detune_cents: self.detune.smoothed.next_step(steps),
+            width: self.width.smoothed.next_step(steps),
+            level: self.level.smoothed.next_step(steps),
+        }
+    }
+
+    fn load(&self, setter: &ParamSetter, osc: OscSettings) {
+        let OscSettings {
+            shape,
+            octave,
+            semitones,
+            fine_cents,
+            unison,
+            detune_cents,
+            width,
+            level,
+        } = osc;
+        set(setter, &self.shape, shape);
+        set(setter, &self.octave, octave);
+        set(setter, &self.semitones, semitones);
+        set(setter, &self.fine, fine_cents);
+        set(setter, &self.unison, unison as i32);
+        set(setter, &self.detune, detune_cents);
+        set(setter, &self.width, width);
+        set(setter, &self.level, level);
+    }
+}
+
+#[derive(Params)]
+pub struct LfoParams {
+    #[id = "lshape"]
+    pub shape: EnumParam<LfoShape>,
+    #[id = "lrate"]
+    pub rate: FloatParam,
+    #[id = "lsync"]
+    pub sync: EnumParam<Sync>,
+    #[id = "lretrg"]
+    pub retrigger: BoolParam,
+}
+
+impl LfoParams {
+    fn new(number: usize, d: &LfoSettings) -> Self {
+        let name = |param: &str| format!("LFO {number} {param}");
+        let factor = FloatRange::skew_factor(-2.0);
+        Self {
+            shape: EnumParam::new(name("Shape"), d.shape),
+            rate: FloatParam::new(
+                name("Rate"),
+                d.rate_hz,
+                FloatRange::Skewed { min: 0.02, max: 20.0, factor },
+            )
+            .with_smoother(SmoothingStyle::Logarithmic(20.0))
+            .with_unit(" Hz")
+            .with_value_to_string(formatters::v2s_f32_rounded(2)),
+            sync: EnumParam::new(name("Sync"), Sync::Free),
+            retrigger: BoolParam::new(name("Retrigger"), d.retrigger),
+        }
+    }
+
+    fn next(&self, steps: u32, tempo: f32) -> LfoSettings {
+        LfoSettings {
+            shape: self.shape.value(),
+            rate_hz: self.sync.value().rate_hz(self.rate.smoothed.next_step(steps), tempo),
+            retrigger: self.retrigger.value(),
+        }
+    }
+
+    fn load(&self, setter: &ParamSetter, lfo: LfoSettings) {
+        let LfoSettings { shape, rate_hz, retrigger } = lfo;
+        set(setter, &self.shape, shape);
+        set(setter, &self.rate, rate_hz);
+        set(setter, &self.sync, Sync::Free);
+        set(setter, &self.retrigger, retrigger);
+    }
+}
+
+#[derive(Params)]
+pub struct SlotParams {
+    #[id = "msrc"]
+    pub source: EnumParam<Source>,
+    #[id = "mdst"]
+    pub destination: EnumParam<Destination>,
+    #[id = "mamt"]
+    pub amount: FloatParam,
+}
+
+impl SlotParams {
+    fn new(number: usize, d: &Slot) -> Self {
+        let name = |param: &str| format!("Mod {number} {param}");
+        Self {
+            source: EnumParam::new(name("Source"), d.source),
+            destination: EnumParam::new(name("Destination"), d.destination),
+            amount: FloatParam::new(
+                name("Amount"),
+                d.amount,
+                FloatRange::Linear { min: -1.0, max: 1.0 },
+            )
+            .with_smoother(SmoothingStyle::Linear(20.0))
+            .with_unit(" %")
+            .with_value_to_string(formatters::v2s_f32_percentage(0))
+            .with_string_to_value(formatters::s2v_f32_percentage()),
+        }
+    }
+
+    /// Current value, without smoothing.
+    pub fn slot(&self) -> Slot {
+        Slot {
+            source: self.source.value(),
+            destination: self.destination.value(),
+            amount: self.amount.value(),
+        }
+    }
+
+    pub fn load(&self, setter: &ParamSetter, slot: Slot) {
+        let Slot { source, destination, amount } = slot;
+        set(setter, &self.source, source);
+        set(setter, &self.destination, destination);
+        set(setter, &self.amount, amount);
+    }
+}
+
+// ─── All parameters ────────────────────────────────────────────────────────
+
+#[derive(Params)]
+pub struct SynthParams {
+    // Not "editor-state": the prototype saved a smaller window under that key.
+    #[persist = "editor-state-2"]
+    pub editor_state: Arc<EguiState>,
+    /// Name of the last preset loaded, for display.
+    #[persist = "preset"]
+    pub preset_name: RwLock<String>,
+
+    #[id = "sens"]
+    pub sensitivity: FloatParam,
+    #[id = "gate"]
+    pub gate: FloatParam,
+    #[id = "glide"]
+    pub glide: FloatParam,
+    #[id = "snap"]
+    pub snap: BoolParam,
+
+    // No prefix for A: keeps the ids of the single-oscillator version.
+    #[nested(group = "Oscillator A")]
+    pub osc_a: OscParams,
+    #[nested(id_prefix = "b", group = "Oscillator B")]
+    pub osc_b: OscParams,
+    #[id = "fm"]
+    pub fm: FloatParam,
+    #[id = "sub"]
+    pub sub: FloatParam,
+    #[id = "suboct"]
+    pub sub_octave: IntParam,
+    #[id = "subdir"]
+    pub sub_direct: BoolParam,
+    #[id = "noise"]
+    pub noise: FloatParam,
+
+    #[id = "drive"]
+    pub drive: FloatParam,
+    #[id = "fmode"]
+    pub filter_mode: EnumParam<FilterMode>,
+    #[id = "cutoff"]
+    pub cutoff: FloatParam,
+    #[id = "reso"]
+    pub resonance: FloatParam,
+    #[id = "envamt"]
+    pub env_amount: FloatParam,
+
+    #[id = "envatk"]
+    pub env_attack: FloatParam,
+    #[id = "envrel"]
+    pub env_release: FloatParam,
+    #[nested(array, group = "LFO")]
+    pub lfos: [LfoParams; 2],
+    #[nested(array, group = "Modulation")]
+    pub mods: [SlotParams; SLOT_COUNT],
+
+    #[id = "dyn"]
+    pub dynamics: FloatParam,
+    #[id = "synth"]
+    pub synth_level: FloatParam,
+    #[id = "dry"]
+    pub dry_level: FloatParam,
+
+    #[id = "midi"]
+    pub midi_out: BoolParam,
+    #[id = "midbnd"]
+    pub midi_bend: BoolParam,
+}
+
 impl Default for SynthParams {
     fn default() -> Self {
-        let d = Settings::default();
+        let d = Settings::DEFAULT;
         Self {
-            editor_state: EguiState::from_size(460, 560),
+            editor_state: EguiState::from_size(EDITOR_SIZE.0, EDITOR_SIZE.1),
+            preset_name: RwLock::new("Init".to_string()),
 
             sensitivity: decibels("Sensitivity", d.sensitivity, -12.0, 30.0),
             gate: decibels("Gate", d.gate, -60.0, -10.0),
-            glide: FloatParam::new(
-                "Glide",
-                d.glide_s * 1000.0,
-                FloatRange::Skewed {
-                    min: 0.0,
-                    max: 500.0,
-                    factor: FloatRange::skew_factor(-2.0),
-                },
-            )
-            .with_unit(" ms")
-            .with_step_size(0.1),
+            glide: milliseconds("Glide", d.glide_s, 500.0),
             snap: BoolParam::new("Snap to semitone", d.snap),
 
-            shape: EnumParam::new("Shape", ShapeParam::Saw),
-            octave: IntParam::new("Octave", d.octave, IntRange::Linear { min: -1, max: 2 }),
-            detune: FloatParam::new(
-                "Detune",
-                d.detune_cents,
-                FloatRange::Linear { min: 0.0, max: 50.0 },
-            )
-            .with_smoother(SmoothingStyle::Linear(20.0))
-            .with_unit(" ct")
-            .with_step_size(0.1),
+            osc_a: OscParams::new("A", &d.osc_a),
+            osc_b: OscParams::new("B", &d.osc_b),
+            fm: percent("FM (B > A)", d.fm),
             sub: percent("Sub", d.sub),
+            sub_octave: IntParam::new(
+                "Sub octave",
+                d.sub_octave,
+                IntRange::Linear { min: -2, max: 0 },
+            ),
+            sub_direct: BoolParam::new("Sub direct", d.sub_direct),
+            noise: percent("Noise", d.noise),
 
+            drive: percent("Drive", d.drive),
+            filter_mode: EnumParam::new("Filter mode", d.filter_mode),
             cutoff: FloatParam::new(
                 "Cutoff",
                 d.cutoff_hz,
@@ -151,76 +454,149 @@ impl Default for SynthParams {
             resonance: percent("Resonance", d.resonance),
             env_amount: percent("Touch > filter", d.env_amount),
 
+            env_attack: milliseconds("Envelope attack", d.env_attack_s, 1000.0),
+            env_release: milliseconds("Envelope release", d.env_release_s, 3000.0),
+            lfos: std::array::from_fn(|i| LfoParams::new(i + 1, &d.lfos[i])),
+            mods: std::array::from_fn(|i| SlotParams::new(i + 1, &d.mods[i])),
+
             dynamics: percent("Dynamics", d.dynamics),
             synth_level: percent("Synth level", 0.7),
             // Some dry signal hides the time the tracker needs to lock.
             dry_level: percent("Dry level", 0.3),
+
+            midi_out: BoolParam::new("MIDI out", false),
+            midi_bend: BoolParam::new("MIDI pitch bend", false),
         }
     }
 }
 
-impl SynthParams {
-    /// Applies a preset through the host, so that it can be undone, saved and
-    /// automated like any manual change. UI thread only.
-    pub fn load_preset(&self, setter: &ParamSetter, preset: &Preset) {
-        fn set<P: Param>(setter: &ParamSetter, param: &P, value: P::Plain) {
-            setter.begin_set_parameter(param);
-            setter.set_parameter(param, value);
-            setter.end_set_parameter(param);
-        }
+/// Changes a parameter through the host, so that it can be undone, saved and
+/// automated like any manual change. UI thread only.
+fn set<P: Param>(setter: &ParamSetter, param: &P, value: P::Plain) {
+    setter.begin_set_parameter(param);
+    setter.set_parameter(param, value);
+    setter.end_set_parameter(param);
+}
 
+impl SynthParams {
+    pub fn load_preset(&self, setter: &ParamSetter, preset: &Preset) {
         // Exhaustive on purpose: a new setting must be handled here to compile.
         let Settings {
             sensitivity: _,
             gate: _,
             glide_s,
             snap,
-            shape,
-            octave,
-            detune_cents,
+            osc_a,
+            osc_b,
+            fm,
             sub,
+            sub_octave,
+            sub_direct,
+            noise,
+            drive,
+            filter_mode,
             cutoff_hz,
             resonance,
             env_amount,
+            env_attack_s,
+            env_release_s,
+            lfos,
+            mods,
             dynamics,
         } = preset.settings;
         set(setter, &self.glide, glide_s * 1000.0);
         set(setter, &self.snap, snap);
-        set(setter, &self.shape, shape.into());
-        set(setter, &self.octave, octave);
-        set(setter, &self.detune, detune_cents);
+        self.osc_a.load(setter, osc_a);
+        self.osc_b.load(setter, osc_b);
+        set(setter, &self.fm, fm);
         set(setter, &self.sub, sub);
+        set(setter, &self.sub_octave, sub_octave);
+        set(setter, &self.sub_direct, sub_direct);
+        set(setter, &self.noise, noise);
+        set(setter, &self.drive, drive);
+        set(setter, &self.filter_mode, filter_mode);
         set(setter, &self.cutoff, cutoff_hz);
         set(setter, &self.resonance, resonance);
         set(setter, &self.env_amount, env_amount);
+        set(setter, &self.env_attack, env_attack_s * 1000.0);
+        set(setter, &self.env_release, env_release_s * 1000.0);
+        for (params, lfo) in self.lfos.iter().zip(lfos) {
+            params.load(setter, lfo);
+        }
+        for (params, slot) in self.mods.iter().zip(mods) {
+            params.load(setter, slot);
+        }
         set(setter, &self.dynamics, dynamics);
         set(setter, &self.synth_level, preset.synth_level);
+        if let Ok(mut name) = self.preset_name.write() {
+            *name = preset.name.to_string();
+        }
     }
 
-    /// Advances the smoothers by one sample. Audio thread only.
-    pub fn next_settings(&self) -> Settings {
+    /// Routes a source to a destination in the first free slot. Does nothing
+    /// if they are already connected or if the matrix is full.
+    pub fn connect(&self, setter: &ParamSetter, source: Source, destination: Destination) {
+        let connected = self
+            .mods
+            .iter()
+            .map(SlotParams::slot)
+            .any(|slot| slot.source == source && slot.destination == destination);
+        if connected {
+            return;
+        }
+        let free = self.mods.iter().find(|params| {
+            let slot = params.slot();
+            slot.source == Source::None || slot.destination == Destination::None
+        });
+        if let Some(params) = free {
+            params.load(setter, Slot::new(source, destination, 0.3));
+        }
+    }
+
+    /// Advances the smoothers by `steps` samples. Audio thread only.
+    pub fn next_settings(&self, steps: u32, tempo: f32) -> Settings {
+        // Smoothers do not accept a step of zero.
+        let steps = steps.max(1);
         Settings {
-            sensitivity: self.sensitivity.smoothed.next(),
-            gate: self.gate.smoothed.next(),
+            sensitivity: self.sensitivity.smoothed.next_step(steps),
+            gate: self.gate.smoothed.next_step(steps),
             glide_s: self.glide.value() / 1000.0,
             snap: self.snap.value(),
-            shape: self.shape.value().into(),
-            octave: self.octave.value(),
-            detune_cents: self.detune.smoothed.next(),
-            sub: self.sub.smoothed.next(),
-            cutoff_hz: self.cutoff.smoothed.next(),
-            resonance: self.resonance.smoothed.next(),
-            env_amount: self.env_amount.smoothed.next(),
-            dynamics: self.dynamics.smoothed.next(),
+            osc_a: self.osc_a.next(steps),
+            osc_b: self.osc_b.next(steps),
+            fm: self.fm.smoothed.next_step(steps),
+            sub: self.sub.smoothed.next_step(steps),
+            sub_octave: self.sub_octave.value(),
+            sub_direct: self.sub_direct.value(),
+            noise: self.noise.smoothed.next_step(steps),
+            drive: self.drive.smoothed.next_step(steps),
+            filter_mode: self.filter_mode.value(),
+            cutoff_hz: self.cutoff.smoothed.next_step(steps),
+            resonance: self.resonance.smoothed.next_step(steps),
+            env_amount: self.env_amount.smoothed.next_step(steps),
+            env_attack_s: self.env_attack.value() / 1000.0,
+            env_release_s: self.env_release.value() / 1000.0,
+            lfos: std::array::from_fn(|i| self.lfos[i].next(steps, tempo)),
+            mods: std::array::from_fn(|i| Slot {
+                amount: self.mods[i].amount.smoothed.next_step(steps),
+                ..self.mods[i].slot()
+            }),
+            dynamics: self.dynamics.smoothed.next_step(steps),
         }
     }
 }
 
-/// Written by the audio thread, read by the UI.
-/// `midi_note == i32::MIN` means "no note".
+// ─── Status ────────────────────────────────────────────────────────────────
+
+/// Written by the audio thread once per block, read by the UI.
 pub struct SynthStatus {
+    /// `i32::MIN` means "no note".
     pub midi_note: AtomicI32,
     pub level: AtomicF32,
+    pub cutoff_hz: AtomicF32,
+    pub lfo_phases: [AtomicF32; 2],
+    /// Indexed by `Source`.
+    pub sources: [AtomicF32; SOURCE_COUNT],
 }
 
 impl Default for SynthStatus {
@@ -228,6 +604,24 @@ impl Default for SynthStatus {
         Self {
             midi_note: AtomicI32::new(i32::MIN),
             level: AtomicF32::new(0.0),
+            cutoff_hz: AtomicF32::new(0.0),
+            lfo_phases: Default::default(),
+            sources: Default::default(),
+        }
+    }
+}
+
+impl SynthStatus {
+    pub fn publish(&self, synth: &BassSynth) {
+        let note = synth.playing_note().map_or(i32::MIN, |n| n.round() as i32);
+        self.midi_note.store(note, Ordering::Relaxed);
+        self.level.store(synth.level(), Ordering::Relaxed);
+        self.cutoff_hz.store(synth.cutoff_hz(), Ordering::Relaxed);
+        for (shared, phase) in self.lfo_phases.iter().zip(synth.lfo_phases()) {
+            shared.store(phase, Ordering::Relaxed);
+        }
+        for (shared, value) in self.sources.iter().zip(synth.sources()) {
+            shared.store(*value, Ordering::Relaxed);
         }
     }
 }
@@ -235,6 +629,7 @@ impl Default for SynthStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::modulation::DESTINATION_COUNT;
     use crate::presets::PRESETS;
 
     /// The host would silently clamp a preset value outside of its range.
@@ -243,21 +638,86 @@ mod tests {
         fn check(preset: &str, param: &FloatParam, value: f32) {
             let kept = param.preview_plain(param.preview_normalized(value));
             let name = param.name();
-            assert!((kept - value).abs() <= 0.01 * value.abs() + 1e-3, "{preset}/{name}: {value} -> {kept}");
+            assert!(
+                (kept - value).abs() <= 0.01 * value.abs() + 1e-3,
+                "{preset}/{name}: {value} -> {kept}"
+            );
+        }
+        fn check_int(preset: &str, param: &IntParam, value: i32) {
+            let kept = param.preview_plain(param.preview_normalized(value));
+            assert_eq!(kept, value, "{preset}/{}", param.name());
+        }
+        fn check_osc(preset: &str, p: &OscParams, s: &OscSettings) {
+            check_int(preset, &p.octave, s.octave);
+            check_int(preset, &p.semitones, s.semitones);
+            check_int(preset, &p.unison, s.unison as i32);
+            check(preset, &p.fine, s.fine_cents);
+            check(preset, &p.detune, s.detune_cents);
+            check(preset, &p.width, s.width);
+            check(preset, &p.level, s.level);
         }
 
         let p = SynthParams::default();
-        for preset in &PRESETS {
-            let s = preset.settings;
-            check(preset.name, &p.glide, s.glide_s * 1000.0);
-            check(preset.name, &p.detune, s.detune_cents);
-            check(preset.name, &p.sub, s.sub);
-            check(preset.name, &p.cutoff, s.cutoff_hz);
-            check(preset.name, &p.resonance, s.resonance);
-            check(preset.name, &p.env_amount, s.env_amount);
-            check(preset.name, &p.dynamics, s.dynamics);
-            check(preset.name, &p.synth_level, preset.synth_level);
-            assert_eq!(p.octave.preview_plain(p.octave.preview_normalized(s.octave)), s.octave);
+        for Preset { name, settings: s, synth_level } in &PRESETS {
+            check_osc(name, &p.osc_a, &s.osc_a);
+            check_osc(name, &p.osc_b, &s.osc_b);
+            check_int(name, &p.sub_octave, s.sub_octave);
+            for (param, value) in [
+                (&p.glide, s.glide_s * 1000.0),
+                (&p.fm, s.fm),
+                (&p.sub, s.sub),
+                (&p.noise, s.noise),
+                (&p.drive, s.drive),
+                (&p.cutoff, s.cutoff_hz),
+                (&p.resonance, s.resonance),
+                (&p.env_amount, s.env_amount),
+                (&p.env_attack, s.env_attack_s * 1000.0),
+                (&p.env_release, s.env_release_s * 1000.0),
+                (&p.lfos[0].rate, s.lfos[0].rate_hz),
+                (&p.lfos[1].rate, s.lfos[1].rate_hz),
+                (&p.dynamics, s.dynamics),
+                (&p.synth_level, *synth_level),
+            ] {
+                check(name, param, value);
+            }
+            for (param, slot) in p.mods.iter().zip(&s.mods) {
+                check(name, &param.amount, slot.amount);
+            }
         }
+    }
+
+    /// `param_enum!` lists the variants by hand: catch a wrong order.
+    #[test]
+    fn enum_lists_match_their_declaration() {
+        fn check<T: Enum + Copy>() {
+            for i in 0..T::variants().len() {
+                assert_eq!(T::from_index(i).to_index(), i);
+            }
+        }
+        check::<Shape>();
+        check::<FilterMode>();
+        check::<LfoShape>();
+        check::<Source>();
+        check::<Destination>();
+        check::<Sync>();
+        assert_eq!(Source::variants().len(), SOURCE_COUNT);
+        assert_eq!(Destination::variants().len(), DESTINATION_COUNT);
+    }
+
+    /// Projects saved with the first version must keep their settings.
+    #[test]
+    fn ids_of_the_first_version_still_exist_and_are_unique() {
+        let ids: Vec<String> =
+            SynthParams::default().param_map().into_iter().map(|(id, _, _)| id).collect();
+        for id in [
+            "sens", "gate", "glide", "snap", "shape", "octave", "detune", "sub", "cutoff", "reso",
+            "envamt", "dyn", "synth", "dry",
+        ] {
+            assert!(ids.iter().any(|other| other == id), "{id} is gone");
+        }
+        let mut unique = ids.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), ids.len());
     }
 }

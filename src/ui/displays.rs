@@ -1,0 +1,161 @@
+//! Graphs. They use the engine's own functions, so they show the real sound.
+
+use std::collections::VecDeque;
+
+use nih_plug_egui::egui::{self, Color32, PointerButton, Pos2, Rect, Sense, Stroke, Ui, Vec2, pos2};
+
+use super::{HISTORY, INSET, LINE, View, source_color};
+use crate::dsp::FilterMode;
+use crate::modulation::{Destination, LfoShape, Source};
+use crate::params::OscParams;
+
+fn screen(ui: &mut Ui, size: Vec2, sense: Sense) -> (Rect, egui::Response) {
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    ui.painter().rect_filled(rect, 4.0, INSET);
+    (rect.shrink2(egui::vec2(4.0, 6.0)), response)
+}
+
+/// Plots `f`, from 0..=1 to -1..=1.
+fn plot(ui: &Ui, rect: Rect, stroke: Stroke, f: impl Fn(f32) -> f32) {
+    let steps = rect.width() as usize * 2;
+    let points: Vec<Pos2> = (0..=steps)
+        .map(|i| {
+            let x = i as f32 / steps as f32;
+            pos2(
+                rect.left() + x * rect.width(),
+                rect.center().y - f(x).clamp(-1.0, 1.0) * rect.height() / 2.0,
+            )
+        })
+        .collect();
+    ui.painter().add(egui::Shape::line(points, stroke));
+}
+
+/// Two cycles of the waveform. For oscillator A, FM by B is included.
+pub fn oscillator(ui: &mut Ui, size: Vec2, view: &View, osc: &OscParams, is_a: bool, color: Color32) {
+    let (rect, _) = screen(ui, size, Sense::hover());
+    let p = view.params;
+    let shape = osc.shape.value();
+    let note = |o: &OscParams| (12 * o.octave.value() + o.semitones.value()) as f32;
+
+    let fm = if is_a { view.live(&p.fm, Destination::Fm) } else { 0.0 };
+    let ratio = ((note(&p.osc_b) - note(&p.osc_a)) / 12.0).exp2();
+    let modulator = p.osc_b.shape.value();
+    let wave = |x: f32, offset: f32| {
+        let t = 2.0 * x;
+        let modulated = t + offset + fm * fm * modulator.value((t * ratio).fract(), 0.0);
+        // A little width on the edges keeps the jumps drawable.
+        shape.value(modulated - modulated.floor(), 0.01)
+    };
+
+    let (level, detune) = if is_a {
+        (Destination::LevelA, Destination::DetuneA)
+    } else {
+        (Destination::LevelB, Destination::DetuneB)
+    };
+    let level = 0.25 + 0.75 * view.live(&osc.level, level);
+    let muted = osc.level.value() == 0.0;
+    let color = if muted { color.gamma_multiply(0.45) } else { color };
+
+    // Faint shifted copies suggest the unison.
+    let voices = osc.unison.value();
+    let spread = view.live(&osc.detune, detune) / 50.0 * 0.12;
+    for i in 1..voices {
+        let side = if i % 2 == 0 { 1.0 } else { -1.0 };
+        let offset = side * spread * ((i + 1) / 2) as f32 / 3.0;
+        plot(ui, rect, Stroke::new(1.0_f32, color.gamma_multiply(0.3)), |x| level * wave(x, offset + 1.0));
+    }
+    plot(ui, rect, Stroke::new(1.8_f32, color), |x| level * wave(x, 0.0));
+}
+
+pub fn lfo(ui: &mut Ui, size: Vec2, shape: LfoShape, phase: f32, color: Color32) {
+    let (rect, _) = screen(ui, size, Sense::hover());
+    // Random values have no fixed curve: draw a typical one.
+    const STEPS: [f32; 6] = [0.3, -0.7, 0.9, -0.2, 0.6, -0.9];
+    let value = |x: f32| match shape {
+        LfoShape::Random => STEPS[((x * 6.0) as usize).min(5)],
+        _ => shape.value(x.min(0.9999)),
+    };
+    plot(ui, rect, Stroke::new(1.8_f32, color), value);
+    let x = rect.left() + phase * rect.width();
+    ui.painter().vline(x, rect.y_range(), Stroke::new(1.0_f32, color.gamma_multiply(0.5)));
+    if shape != LfoShape::Random {
+        let y = rect.center().y - value(phase) * rect.height() / 2.0;
+        ui.painter().circle_filled(pos2(x, y), 3.5, color);
+    }
+}
+
+/// Recent history of the envelope, with the gate threshold.
+pub fn envelope(ui: &mut Ui, size: Vec2, history: &VecDeque<f32>, gate: f32) {
+    let (rect, _) = screen(ui, size, Sense::hover());
+    let color = source_color(Source::Envelope);
+    // Square root: quiet playing stays visible.
+    let y = |level: f32| rect.bottom() - level.clamp(0.0, 1.0).sqrt() * rect.height();
+    ui.painter().hline(rect.x_range(), y(gate), Stroke::new(1.0_f32, LINE));
+    let missing = HISTORY - history.len();
+    let points = history
+        .iter()
+        .enumerate()
+        .map(|(i, &level)| {
+            let x = (missing + i) as f32 / (HISTORY - 1) as f32;
+            pos2(rect.left() + x * rect.width(), y(level))
+        })
+        .collect();
+    ui.painter().add(egui::Shape::line(points, Stroke::new(1.8_f32, color)));
+}
+
+/// Gain in dB of the engine's filter.
+fn response_db(mode: FilterMode, frequency_ratio: f32, q: f32) -> f32 {
+    let x2 = frequency_ratio * frequency_ratio;
+    let band = frequency_ratio / q;
+    let denominator = ((1.0 - x2) * (1.0 - x2) + band * band).sqrt();
+    let numerator = match mode {
+        FilterMode::Lowpass => 1.0,
+        FilterMode::Bandpass => band,
+        FilterMode::Highpass => x2,
+        FilterMode::Notch => (1.0 - x2).abs(),
+    };
+    20.0 * (numerator / denominator).max(1e-5).log10()
+}
+
+/// Response curve; drag it to set cutoff (across) and resonance (up).
+pub fn filter(ui: &mut Ui, size: Vec2, view: &View, color: Color32) {
+    const LOW_HZ: f32 = 20.0;
+    const OCTAVES: f32 = 10.0;
+    let p = view.params;
+    let (rect, response) = screen(ui, size, Sense::drag());
+
+    if response.drag_started_by(PointerButton::Primary) {
+        view.setter.begin_set_parameter(&p.cutoff);
+        view.setter.begin_set_parameter(&p.resonance);
+    }
+    if response.dragged_by(PointerButton::Primary) {
+        let delta = response.drag_delta();
+        if delta != Vec2::ZERO {
+            let cutoff = p.cutoff.value() * (delta.x / rect.width() * OCTAVES).exp2();
+            view.setter.set_parameter(&p.cutoff, cutoff.clamp(40.0, 12_000.0));
+            let resonance = p.resonance.value() - delta.y / rect.height();
+            view.setter.set_parameter(&p.resonance, resonance.clamp(0.0, 1.0));
+        }
+    }
+    if response.drag_stopped_by(PointerButton::Primary) {
+        view.setter.end_set_parameter(&p.cutoff);
+        view.setter.end_set_parameter(&p.resonance);
+    }
+    response.on_hover_cursor(egui::CursorIcon::Move);
+
+    let curve = |cutoff: f32, resonance: f32, stroke: Stroke| {
+        let q = 0.707 * (4.0 * resonance).exp2();
+        plot(ui, rect, stroke, |x| {
+            let ratio = LOW_HZ * (x * OCTAVES).exp2() / cutoff;
+            // From -36 dB at the bottom to +24 dB at the top.
+            (response_db(p.filter_mode.value(), ratio, q) + 6.0) / 30.0
+        });
+    };
+    let playing = view.playing;
+    let set_color = if playing { color.gamma_multiply(0.35) } else { color };
+    curve(p.cutoff.value(), p.resonance.value(), Stroke::new(1.8_f32, set_color));
+    if playing {
+        let resonance = view.live(&p.resonance, Destination::Resonance);
+        curve(view.cutoff_hz.max(20.0), resonance, Stroke::new(1.8_f32, color));
+    }
+}

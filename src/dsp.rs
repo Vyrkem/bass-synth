@@ -9,31 +9,53 @@ fn one_pole_coeff(time_s: f32, sample_rate: f32) -> f32 {
 
 // ─── State-variable filter ─────────────────────────────────────────────────
 
-/// Zero-delay-feedback state-variable low-pass (Zavalishin / Simper form).
-/// Stays stable when the cutoff is modulated on every sample.
-#[derive(Default)]
-pub struct Lowpass {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FilterMode {
+    Lowpass,
+    Bandpass,
+    Highpass,
+    Notch,
+}
+
+/// Filter tuning, separate from its state so that channels can share it.
+#[derive(Clone, Copy)]
+pub struct SvfCoeffs {
+    g: f32,
+    k: f32,
+    a1: f32,
+}
+
+impl SvfCoeffs {
+    /// `q` = 0.707 is flat; higher values resonate.
+    pub fn new(cutoff_hz: f32, q: f32, sample_rate: f32) -> Self {
+        let g = (PI * cutoff_hz.clamp(10.0, sample_rate * 0.45) / sample_rate).tan();
+        let k = 1.0 / q;
+        Self { g, k, a1: 1.0 / (1.0 + g * (g + k)) }
+    }
+}
+
+/// Zero-delay-feedback state-variable filter (Zavalishin / Simper form).
+/// Stays stable when the cutoff is modulated quickly.
+#[derive(Clone, Copy, Default)]
+pub struct Svf {
     ic1: f32,
     ic2: f32,
 }
 
-impl Lowpass {
-    pub fn reset(&mut self) {
-        *self = Self::default();
-    }
-
-    /// `q` = 0.707 is flat; higher values resonate.
-    pub fn process(&mut self, input: f32, cutoff_hz: f32, q: f32, sample_rate: f32) -> f32 {
-        let g = (PI * cutoff_hz.clamp(10.0, sample_rate * 0.45) / sample_rate).tan();
-        let k = 1.0 / q;
-        let a1 = 1.0 / (1.0 + g * (g + k));
-        let a2 = g * a1;
+impl Svf {
+    pub fn process(&mut self, input: f32, c: &SvfCoeffs, mode: FilterMode) -> f32 {
+        let a2 = c.g * c.a1;
         let v3 = input - self.ic2;
-        let v1 = a1 * self.ic1 + a2 * v3;
-        let v2 = self.ic2 + a2 * self.ic1 + g * a2 * v3;
-        self.ic1 = 2.0 * v1 - self.ic1;
-        self.ic2 = 2.0 * v2 - self.ic2;
-        v2
+        let band = c.a1 * self.ic1 + a2 * v3;
+        let low = self.ic2 + a2 * self.ic1 + c.g * a2 * v3;
+        self.ic1 = 2.0 * band - self.ic1;
+        self.ic2 = 2.0 * low - self.ic2;
+        match mode {
+            FilterMode::Lowpass => low,
+            FilterMode::Bandpass => c.k * band,
+            FilterMode::Highpass => input - c.k * band - low,
+            FilterMode::Notch => input - c.k * band,
+        }
     }
 }
 
@@ -83,32 +105,89 @@ impl EnvelopeFollower {
 pub enum Shape {
     Saw,
     Square,
+    Triangle,
     Sine,
 }
 
-/// Phase-accumulator oscillator, anti-aliased with PolyBLEP.
-#[derive(Default)]
-pub struct Oscillator {
-    phase: f32,
-}
-
-impl Oscillator {
-    pub fn reset(&mut self) {
-        self.phase = 0.0;
-    }
-
-    pub fn process(&mut self, freq: f32, shape: Shape, sample_rate: f32) -> f32 {
-        let dt = (freq / sample_rate).clamp(0.0, 0.45);
-        let t = self.phase;
-        self.phase = (t + dt).fract();
-        match shape {
+impl Shape {
+    /// Value in -1..=1 for a phase in 0..=1, anti-aliased for a phase
+    /// increment of `dt` per sample (0 = exact shape).
+    pub fn value(self, t: f32, dt: f32) -> f32 {
+        match self {
             Shape::Saw => 2.0 * t - 1.0 - poly_blep(t, dt),
             Shape::Square => {
                 let naive = if t < 0.5 { 1.0 } else { -1.0 };
                 naive + poly_blep(t, dt) - poly_blep((t + 0.5).fract(), dt)
             }
+            // Harmonics fall fast enough to need no correction at bass pitch.
+            Shape::Triangle => 1.0 - 4.0 * ((t + 0.25).fract() - 0.5).abs(),
             Shape::Sine => (TAU * t).sin(),
         }
+    }
+}
+
+pub const MAX_UNISON: usize = 7;
+
+/// Oscillator made of up to `MAX_UNISON` detuned copies spread in stereo.
+pub struct UnisonOscillator {
+    phases: [f32; MAX_UNISON],
+    increments: [f32; MAX_UNISON],
+    /// Left and right gains.
+    pans: [[f32; 2]; MAX_UNISON],
+    voices: usize,
+}
+
+impl UnisonOscillator {
+    pub fn new() -> Self {
+        Self {
+            // Golden-ratio phases: the copies never start all in phase.
+            phases: std::array::from_fn(|i| (i as f32 * 0.618_034).fract()),
+            increments: [0.0; MAX_UNISON],
+            pans: [[1.0; 2]; MAX_UNISON],
+            voices: 1,
+        }
+    }
+
+    /// `detune_cents` separates the lowest and highest copies; `width` 0..=1.
+    pub fn configure(
+        &mut self,
+        freq: f32,
+        voices: usize,
+        detune_cents: f32,
+        width: f32,
+        sample_rate: f32,
+    ) {
+        self.voices = voices.clamp(1, MAX_UNISON);
+        // Constant power whatever the number of copies.
+        let gain = 1.0 / (self.voices as f32).sqrt();
+        for i in 0..self.voices {
+            // -1 for the lowest copy, +1 for the highest.
+            let position = if self.voices == 1 {
+                0.0
+            } else {
+                2.0 * i as f32 / (self.voices - 1) as f32 - 1.0
+            };
+            let ratio = (position * detune_cents / 2400.0).exp2();
+            self.increments[i] = (freq * ratio / sample_rate).clamp(0.0, 0.45);
+            self.pans[i] = [
+                gain * (1.0 - width * position.max(0.0)),
+                gain * (1.0 - width * (-position).max(0.0)),
+            ];
+        }
+    }
+
+    /// `phase_mod` is in cycles.
+    pub fn process(&mut self, shape: Shape, phase_mod: f32) -> [f32; 2] {
+        let mut out = [0.0; 2];
+        for i in 0..self.voices {
+            let dt = self.increments[i];
+            let t = self.phases[i] + phase_mod;
+            let y = shape.value(t - t.floor(), dt);
+            out[0] += y * self.pans[i][0];
+            out[1] += y * self.pans[i][1];
+            self.phases[i] = (self.phases[i] + dt).fract();
+        }
+        out
     }
 }
 
@@ -148,7 +227,7 @@ pub struct PitchTracker {
     sample_rate: f32,
     decimation: usize,
     decimation_count: usize,
-    anti_alias: [Lowpass; 2],
+    anti_alias: [(Svf, SvfCoeffs); 2],
 
     /// Every sample is written twice, `len` apart, so the latest `len`
     /// samples are always available as one contiguous slice.
@@ -176,7 +255,9 @@ impl PitchTracker {
             sample_rate,
             decimation,
             decimation_count: 0,
-            anti_alias: Default::default(),
+            // Butterworth 4th order = two 2nd-order sections with these Qs.
+            anti_alias: [0.541, 1.307]
+                .map(|q| (Svf::default(), SvfCoeffs::new(ANTI_ALIAS_HZ, q, sample_rate))),
             history: vec![0.0; len * 2],
             len,
             write_pos: 0,
@@ -191,7 +272,7 @@ impl PitchTracker {
 
     pub fn reset(&mut self) {
         self.history.fill(0.0);
-        self.anti_alias.iter_mut().for_each(Lowpass::reset);
+        self.anti_alias.iter_mut().for_each(|(filter, _)| *filter = Svf::default());
         self.forget_note();
     }
 
@@ -203,9 +284,10 @@ impl PitchTracker {
 
     /// Feeds one full-rate sample; returns the note currently held, in Hz.
     pub fn process(&mut self, input: f32) -> Option<f32> {
-        // Butterworth 4th order = two 2nd-order sections with these Qs.
-        let x = self.anti_alias[0].process(input, ANTI_ALIAS_HZ, 0.541, self.sample_rate);
-        let x = self.anti_alias[1].process(x, ANTI_ALIAS_HZ, 1.307, self.sample_rate);
+        let mut x = input;
+        for (filter, coeffs) in &mut self.anti_alias {
+            x = filter.process(x, coeffs, FilterMode::Lowpass);
+        }
 
         self.decimation_count += 1;
         if self.decimation_count >= self.decimation {
