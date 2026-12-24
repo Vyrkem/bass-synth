@@ -227,12 +227,11 @@ const MIN_FREQ_HZ: f32 = 28.0;
 const MAX_FREQ_HZ: f32 = 800.0;
 /// Length of signal compared with its delayed copy.
 const WINDOW_S: f32 = 0.030;
+/// The longest a `Tuning` may ask for.
+const LONGEST_WINDOW_S: f32 = 0.035;
 /// Decimated samples between two analyses (~2.7 ms).
 const HOP: usize = 16;
 const YIN_THRESHOLD: f32 = 0.15;
-/// Agreeing estimates required before jumping to a new note.
-/// Higher = fewer glitches, but one more hop of latency each.
-const CONFIRMATIONS: u32 = 3;
 const SAME_NOTE_SEMITONES: f32 = 0.5;
 /// Without a pluck (hammer-on, slide), a new note must also be steady: hum
 /// drags the pitch of a dying note around, a fretted note stays in place.
@@ -287,11 +286,49 @@ const PLUCK_HOPS: usize = 13;
 const PLUCK_STEADY_RATIO: f32 = 1.15;
 /// Two plucks are separated by at least this much without a sharp rise.
 const PLUCK_GAP_S: f32 = 0.02;
-/// Decide anyway past this delay, the time to lock on the lowest note.
-const LOCK_LONGEST_S: f32 = 0.066;
+/// If the pitch is still blurred by then, by two strings ringing together,
+/// give up: playing the old note again would be worse than nothing.
+const LOCK_LONGEST_S: f32 = 0.15;
+
+/// Two strings together repeat at a lower common pitch, often an octave under
+/// the new note. A dip that is not clean, with another one this deep at half
+/// the period, is such a mix. A single string has a clean dip.
+const MIX_DIP: f32 = 0.05;
+const MIX_HALF_DIP: f32 = 0.35;
+
+/// How the tracker trades speed for tolerance to untidy playing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tracking {
+    Fast,
+    Normal,
+    Tolerant,
+}
+
+struct Tuning {
+    /// Length of signal compared with its past.
+    window_s: f32,
+    /// Agreeing estimates needed to start a note. Higher = fewer glitches, but
+    /// one more hop of latency each.
+    confirmations: u32,
+    /// Same, when two strings ring together.
+    blurred: u32,
+}
+
+impl Tracking {
+    fn tuning(self) -> Tuning {
+        match self {
+            Tracking::Fast => Tuning { window_s: 0.024, confirmations: 2, blurred: 2 },
+            Tracking::Normal => Tuning { window_s: WINDOW_S, confirmations: 3, blurred: 3 },
+            Tracking::Tolerant => {
+                Tuning { window_s: LONGEST_WINDOW_S, confirmations: 3, blurred: 8 }
+            }
+        }
+    }
+}
 
 /// Low-latency monophonic pitch tracker, cheap enough for the audio thread.
 pub struct PitchTracker {
+    tuning: Tuning,
     sample_rate: f32,
     decimation: usize,
     decimation_count: usize,
@@ -346,8 +383,9 @@ impl PitchTracker {
         let rate = sample_rate / decimation as f32;
         let tau_max = (rate / MIN_FREQ_HZ).ceil() as usize;
         let window = (rate * WINDOW_S) as usize;
-        let len = window + tau_max;
+        let len = (rate * LONGEST_WINDOW_S) as usize + tau_max;
         Self {
+            tuning: Tracking::Normal.tuning(),
             sample_rate,
             decimation,
             decimation_count: 0,
@@ -449,7 +487,7 @@ impl PitchTracker {
         }
         if let Some((freq, dip)) = clear {
             self.unclear_for = 0.0;
-            self.confirm(freq, dip, CONFIRMATIONS, elapsed);
+            self.confirm(freq, dip, self.tuning.confirmations, elapsed);
         } else {
             self.unclear_for += elapsed;
             let attacked = (MIXED_DELAY_S..ATTACK_S).contains(&self.since_attack);
@@ -500,6 +538,10 @@ impl PitchTracker {
         significant && steady && first && level > lowest * ATTACK_RATIO
     }
 
+    pub fn set_tracking(&mut self, tracking: Tracking) {
+        self.tuning = tracking.tuning();
+    }
+
     /// 0 = never detect repeated notes, 1 = on the slightest pluck.
     pub fn set_repeat_sensitivity(&mut self, sensitivity: f32) {
         let distance = 1.0 - sensitivity;
@@ -518,9 +560,11 @@ impl PitchTracker {
         let settled = self.unclear_for == 0.0
             && self.confirmations == 0
             && *age >= LOCK_FIXED_S + LOCK_PERIODS / held;
+        if settled {
+            self.repeated = true;
+        }
         if settled || *age >= LOCK_LONGEST_S {
             self.pending_attack = None;
-            self.repeated = true;
         }
     }
 
@@ -567,15 +611,17 @@ impl PitchTracker {
     /// the depth of the dip (0 = perfectly periodic).
     fn detect(&mut self) -> Option<(f32, f32)> {
         let x = &self.history[self.write_pos..self.write_pos + self.len];
-        let recent = &x[self.len - self.window..];
+        let rate = self.sample_rate / self.decimation as f32;
+        let window = (rate * self.tuning.window_s) as usize;
+        let recent = &x[self.len - window..];
         let tau_max = self.diff.len() - 1;
 
         // Cumulative mean normalized difference.
         self.diff[0] = 1.0;
         let mut running = 0.0;
         for tau in 1..=tau_max {
-            let start = self.len - self.window - tau;
-            let delayed = &x[start..start + self.window];
+            let start = self.len - window - tau;
+            let delayed = &x[start..start + window];
             let d: f32 = recent.iter().zip(delayed).map(|(a, b)| (a - b) * (a - b)).sum();
             running += d;
             self.diff[tau] = if running > 0.0 { d * tau as f32 / running } else { 1.0 };
@@ -590,6 +636,15 @@ impl PitchTracker {
             return None;
         }
 
+        if self.current.is_some() && self.diff[tau] > MIX_DIP {
+            let half = tau / 2;
+            let around = half.saturating_sub(1).max(self.tau_min())..=half + 1;
+            if let Some(t) = around.min_by(|&a, &b| self.diff[a].total_cmp(&self.diff[b]))
+                && self.diff[t] < MIX_HALF_DIP
+            {
+                tau = t;
+            }
+        }
         Some((self.refine(tau), self.diff[tau]))
     }
 
@@ -660,6 +715,9 @@ impl PitchTracker {
 
         let plucked = self.current.is_none() || self.since_attack < ATTACK_S;
         let (required, tolerance) = if plucked {
+            // Two strings ringing together: what they add up to seldom lasts.
+            let blurred = self.current.is_some() && dip > MIX_DIP;
+            let required = if blurred { required.max(self.tuning.blurred) } else { required };
             (required, SAME_NOTE_SEMITONES)
         } else {
             (required.max(UNPLUCKED_CONFIRMATIONS), STEADY_SEMITONES)

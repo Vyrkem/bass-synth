@@ -14,7 +14,9 @@ use nih_plug_egui::create_egui_editor;
 
 use crate::modulation::{Destination, SLOT_COUNT, SOURCE_COUNT, Slot, Source};
 use crate::params::{EDITOR_SIZE, OscParams, SlotParams, SynthParams, SynthStatus};
+use crate::dsp::Tracking;
 use crate::presets::PRESETS;
+use crate::user_presets::Library;
 use widgets::{amount_bar, choice_row, combo, knob, source_chip, toggle};
 
 pub const BACKGROUND: Color32 = Color32::from_rgb(18, 20, 24);
@@ -60,6 +62,17 @@ struct EditorMemory {
     /// LFO shown in the shared panel.
     lfo: usize,
     envelope: VecDeque<f32>,
+    library: Library,
+    /// The window to save a preset, when open.
+    saving: Option<Saving>,
+}
+
+struct Saving {
+    name: String,
+    /// "Delete" was clicked once.
+    deleting: bool,
+    just_opened: bool,
+    error: String,
 }
 
 /// Everything the widgets need, read once per frame.
@@ -96,7 +109,11 @@ pub fn create_editor(
     create_egui_editor(
         params.editor_state.clone(),
         EditorMemory::default(),
-        |ctx, _| apply_style(ctx),
+        |ctx, memory: &mut EditorMemory| {
+            apply_style(ctx);
+            memory.library.refresh();
+            memory.saving = None;
+        },
         move |ctx, setter, memory| {
             let load = |value: &atomic_float::AtomicF32| value.load(Ordering::Relaxed);
             let note = status.midi_note.load(Ordering::Relaxed);
@@ -147,7 +164,7 @@ fn draw(ui: &mut Ui, view: &View, memory: &mut EditorMemory, note: i32, level: f
     .shrink(GAP);
     let rows = split_rows(full, &[40.0, 268.0, 152.0]);
 
-    draw_top_bar(ui, rows[0], view, &mut memory.tab, note, level);
+    draw_top_bar(ui, rows[0], view, memory, note, level);
     match memory.tab {
         Tab::Osc => draw_osc_tab(ui, rows[1], view),
         Tab::Fx => draw_fx_tab(ui, rows[1], view),
@@ -209,6 +226,14 @@ fn draw_global_tab(ui: &mut Ui, rect: Rect, view: &View) {
     };
     panel(ui, row[0], "TRACKING", NEUTRAL, |ui| {
         ui.add_space(6.0);
+        choice_row(ui, view, &p.tracking, 240.0, NEUTRAL);
+        let help = match p.tracking.value() {
+            Tracking::Fast => "Quickest response. Mute each string before the next note.",
+            Tracking::Normal => "Balance between response and tolerance.",
+            Tracking::Tolerant => "Fewer stray notes when strings overlap, but a little later.",
+        };
+        ui.label(egui::RichText::new(help).size(12.0).color(DIM));
+        ui.add_space(12.0);
         option(ui, &p.snap, "Snap", "Plays exact semitones. Bends, slides and vibrato are lost.");
         knob_option(
             ui,
@@ -328,7 +353,7 @@ fn draw_top_bar(
     ui: &mut Ui,
     rect: Rect,
     view: &View,
-    tab: &mut Tab,
+    memory: &mut EditorMemory,
     note: i32,
     level: f32,
 ) {
@@ -377,34 +402,158 @@ fn draw_top_bar(
     );
 
     let tabs = Rect::from_min_size(rect.left_top() + vec2(136.0, 0.0), vec2(272.0, rect.height()));
-    draw_tabs(ui, tabs, view, tab);
+    draw_tabs(ui, tabs, view, &mut memory.tab);
 
-    let browser = Rect::from_center_size(rect.left_center() + vec2(556.0, 0.0), vec2(250.0, 26.0));
+    let browser = Rect::from_min_size(rect.left_top() + vec2(428.0, 7.0), vec2(262.0, 26.0));
     ui.allocate_new_ui(egui::UiBuilder::new().id_salt("presets").max_rect(browser), |ui| {
-        ui.horizontal_centered(|ui| {
-            let current = view.params.preset_name.read().map(|n| n.clone()).unwrap_or_default();
-            let index = PRESETS.iter().position(|preset| preset.name == current).unwrap_or(0);
-            let load = |index: usize| view.params.load_preset(view.setter, &PRESETS[index]);
+        ui.horizontal_centered(|ui| draw_browser(ui, view, memory));
+    });
+    draw_saving(ui.ctx(), browser.left_bottom() + vec2(0.0, 6.0), view, memory);
+}
 
-            if ui.add_sized([26.0, 24.0], egui::Button::new("<")).clicked() {
-                load((index + PRESETS.len() - 1) % PRESETS.len());
+/// Factory presets, then those of the player.
+fn draw_browser(ui: &mut Ui, view: &View, memory: &mut EditorMemory) {
+    let current = preset_name(view);
+    let library = &mut memory.library;
+    let count = PRESETS.len() + library.names().len();
+    let index = PRESETS
+        .iter()
+        .map(|preset| preset.name)
+        .chain(library.names().iter().map(String::as_str))
+        .position(|name| name == current);
+
+    let mut chosen = None;
+    if ui.add_sized([26.0, 24.0], egui::Button::new("<")).clicked() {
+        chosen = Some(index.map_or(0, |index| (index + count - 1) % count));
+    }
+    let list = egui::ComboBox::from_id_salt("preset")
+        .selected_text(&current)
+        .width(138.0)
+        .height(440.0)
+        .truncate()
+        .show_ui(ui, |ui| {
+            for (i, preset) in PRESETS.iter().enumerate() {
+                if ui.selectable_label(Some(i) == index, preset.name).clicked() {
+                    chosen = Some(i);
+                }
             }
-            egui::ComboBox::from_id_salt("preset")
-                .selected_text(&current)
-                .width(170.0)
-                .height(400.0)
-                .show_ui(ui, |ui| {
-                    for (i, preset) in PRESETS.iter().enumerate() {
-                        if ui.selectable_label(i == index, preset.name).clicked() {
-                            load(i);
+            if !library.names().is_empty() {
+                ui.separator();
+                ui.label(egui::RichText::new("MY PRESETS").size(11.0).color(DIM));
+            }
+            for (i, name) in (PRESETS.len()..).zip(library.names()) {
+                if ui.selectable_label(Some(i) == index, name).clicked() {
+                    chosen = Some(i);
+                }
+            }
+        });
+    if ui.add_sized([26.0, 24.0], egui::Button::new(">")).clicked() {
+        chosen = Some(index.map_or(0, |index| (index + 1) % count));
+    }
+
+    if let Some(i) = chosen {
+        memory.saving = None;
+        if let Some(preset) = PRESETS.get(i) {
+            view.params.load_preset(view.setter, preset);
+        } else if let Some(name) = library.names().get(i - PRESETS.len()).cloned() {
+            match library.load(&name) {
+                Ok(sound) => view.params.load_sound(view.setter, &name, &sound),
+                Err(error) => memory.saving = Some(Saving::new(name, error)),
+            }
+        }
+    }
+    // Another instance may have saved something since. After `chosen` is used,
+    // since this can move the presets.
+    if list.response.clicked() {
+        library.refresh();
+    }
+
+    if ui.add_sized([46.0, 24.0], egui::Button::new("Save")).clicked() {
+        memory.saving = match memory.saving {
+            Some(_) => None,
+            None if library.contains(&current) => Some(Saving::new(current, String::new())),
+            None => Some(Saving::new(library.free_name(&current), String::new())),
+        };
+    }
+}
+
+fn preset_name(view: &View) -> String {
+    view.params.preset_name.read().map(|name| name.clone()).unwrap_or_default()
+}
+
+impl Saving {
+    fn new(name: String, error: String) -> Self {
+        Self { name, deleting: false, just_opened: true, error }
+    }
+}
+
+/// Every action works with the mouse alone: on Linux, some hosts keep the
+/// keyboard for themselves.
+fn draw_saving(ctx: &egui::Context, position: egui::Pos2, view: &View, memory: &mut EditorMemory) {
+    let Some(saving) = &mut memory.saving else { return };
+    let library = &mut memory.library;
+    let mut save_as = None;
+    let mut close = false;
+
+    let area = egui::Area::new(egui::Id::new("saving")).order(egui::Order::Foreground);
+    area.fixed_pos(position).show(ctx, |ui| {
+        let frame = egui::Frame::popup(ui.style()).inner_margin(10.0);
+        frame.show(ui, |ui| {
+            ui.set_width(262.0);
+            ui.label(egui::RichText::new("SAVE THIS SOUND").size(12.0).color(DIM));
+            let field = ui.add(egui::TextEdit::singleline(&mut saving.name).desired_width(254.0));
+            if std::mem::take(&mut saving.just_opened) {
+                field.request_focus();
+            }
+            if field.changed() {
+                saving.deleting = false;
+                saving.error.clear();
+            }
+            let enter = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+
+            let name = saving.name.trim().to_string();
+            let exists = library.contains(&name);
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui.button(if exists { "Replace" } else { "Save" }).clicked() || enter {
+                    save_as = Some(name.clone());
+                }
+                if exists {
+                    if ui.button("Save a copy").clicked() {
+                        save_as = Some(library.free_name(&name));
+                    }
+                    let label = if saving.deleting { "Really delete?" } else { "Delete" };
+                    if ui.button(label).clicked() {
+                        if !saving.deleting {
+                            saving.deleting = true;
+                        } else if let Err(error) = library.delete(&name) {
+                            saving.error = error;
+                        } else {
+                            close = true;
                         }
                     }
-                });
-            if ui.add_sized([26.0, 24.0], egui::Button::new(">")).clicked() {
-                load((index + 1) % PRESETS.len());
+                }
+                close |= ui.button("Cancel").clicked();
+            });
+            if !saving.error.is_empty() {
+                let color = Color32::from_rgb(240, 90, 80);
+                ui.label(egui::RichText::new(&saving.error).size(12.0).color(color));
             }
         });
     });
+
+    if let Some(name) = save_as {
+        match library.save(&name, &view.params.sound()) {
+            Ok(name) => {
+                view.params.set_preset_name(&name);
+                close = true;
+            }
+            Err(error) => saving.error = error,
+        }
+    }
+    if close || ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+        memory.saving = None;
+    }
 }
 
 fn draw_tabs(ui: &mut Ui, rect: Rect, view: &View, current: &mut Tab) {

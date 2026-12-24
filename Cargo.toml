@@ -21,3 +21,4 @@ nih_plug = { git = "https://github.com/robbert-vdh/nih-plug" }
 nih_plug_egui = { git = "https://github.com/robbert-vdh/nih-plug" }
 atomic_float = "1.0"
 hound = "3.5"
+serde_json = "1.0"

@@ -1,7 +1,7 @@
 //! Factory presets.
 //!
-//! A preset changes the sound only. Sensitivity, gate and repeat depend on the bass
-//! and the player, and the dry level on the routing, so they are left alone.
+//! A preset changes the sound only. Sensitivity, gate, repeat and tracking depend on
+//! the bass and the player, and the dry level on the routing, so they are left alone.
 
 use crate::dsp::{FilterMode, Shape};
 use crate::effects::{ChorusSettings, DistortionMode, DistortionSettings};
@@ -10,7 +10,7 @@ use crate::synth::{LfoSettings, OscSettings, Settings};
 
 pub struct Preset {
     pub name: &'static str,
-    /// `sensitivity`, `gate` and `repeat` are ignored.
+    /// `sensitivity`, `gate`, `repeat` and `tracking` are ignored.
     pub settings: Settings,
     /// Also compensates for the loudness differences between presets.
     pub synth_level: f32,
@@ -333,7 +333,8 @@ pub const PRESETS: [Preset; 15] = [
         },
         synth_level: 0.851,
     },
-    // Drawbars: sub, A and B are harmonics 1, 2 and 3.
+    // House and UK garage organ: harmonics 1, 2 and 3 as drawbars, with a
+    // knock of third harmonic and FM on the attack. Mono and tight.
     Preset {
         name: "Organ Bass",
         settings: Settings {
@@ -341,32 +342,42 @@ pub const PRESETS: [Preset; 15] = [
                 shape: Shape::Sine,
                 octave: 1,
                 unison: 1,
-                level: 0.7,
+                level: 0.3,
                 ..INIT.osc_a
             },
             osc_b: OscSettings {
                 shape: Shape::Sine,
                 octave: 1,
                 semitones: 7,
-                level: 0.35,
+                level: 0.06,
                 ..INIT.osc_b
             },
             glide_s: 0.0,
             snap: true,
-            fm: 0.2,
-            sub: 0.8,
+            fm: 0.12,
+            sub: 0.95,
             sub_octave: -1,
             sub_direct: true,
-            drive: 0.2,
-            cutoff_hz: 2500.0,
-            resonance: 0.0,
+            drive: 0.3,
+            cutoff_hz: 700.0,
+            resonance: 0.1,
             env_amount: 0.1,
-            chorus: ChorusSettings { on: true, rate_hz: 4.5, depth: 0.08, mix: 0.4 },
-            // The click of the key: more third harmonic on the attack.
-            mods: mods([Slot::new(From::Envelope, To::LevelB, 0.5)]),
-            dynamics: 0.15,
+            adsr: AdsrSettings {
+                attack_s: 0.001,
+                decay_s: 0.4,
+                sustain: 0.3,
+                release_s: 0.07,
+                amp: true,
+            },
+            mods: mods([
+                Slot::new(From::Adsr, To::LevelA, 0.4),
+                Slot::new(From::Adsr, To::LevelB, 0.5),
+                Slot::new(From::Adsr, To::Fm, 0.35),
+                Slot::new(From::Adsr, To::Cutoff, 0.35),
+            ]),
+            dynamics: 0.3,
             ..INIT
         },
-        synth_level: 0.367,
+        synth_level: 0.617,
     },
 ];

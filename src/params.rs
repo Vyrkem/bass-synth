@@ -7,18 +7,20 @@ use atomic_float::AtomicF32;
 use nih_plug::prelude::*;
 use nih_plug_egui::EguiState;
 
-use crate::dsp::{FilterMode, MAX_UNISON, Shape};
+use crate::dsp::{FilterMode, MAX_UNISON, Shape, Tracking};
 use crate::effects::{ChorusSettings, DistortionMode, DistortionSettings};
 use crate::modulation::{AdsrSettings, Destination, LfoShape, SLOT_COUNT, SOURCE_COUNT, Slot, Source};
 use crate::presets::Preset;
 use crate::synth::{BassSynth, LfoSettings, OscSettings, Settings};
+use crate::user_presets::Values;
 
 pub const EDITOR_SIZE: (u32, u32) = (980, 492);
 
 // ─── Enums ─────────────────────────────────────────────────────────────────
 
 /// Makes engine enums usable as parameters, without nih-plug in the engine.
-/// The ids are saved in projects: never change them.
+/// The ids are saved in projects, and the positions in the presets of the
+/// player: never change them, and add new variants at the end.
 macro_rules! param_enum {
     ($type:ident { $($variant:ident = $id:literal, $name:literal;)* }) => {
         impl Enum for $type {
@@ -44,6 +46,12 @@ param_enum!(Shape {
     Square = "square", "Square";
     Triangle = "triangle", "Triangle";
     Sine = "sine", "Sine";
+});
+
+param_enum!(Tracking {
+    Fast = "fast", "Fast";
+    Normal = "normal", "Normal";
+    Tolerant = "tolerant", "Tolerant";
 });
 
 param_enum!(FilterMode {
@@ -524,6 +532,8 @@ pub struct SynthParams {
     pub gate: FloatParam,
     #[id = "repeat"]
     pub repeat: FloatParam,
+    #[id = "track"]
+    pub tracking: EnumParam<Tracking>,
     #[id = "glide"]
     pub glide: FloatParam,
     #[id = "snap"]
@@ -597,6 +607,7 @@ impl Default for SynthParams {
             sensitivity: decibels("Sensitivity", d.sensitivity, -12.0, 30.0),
             gate: decibels("Gate", d.gate, -60.0, -10.0),
             repeat: percent("Repeat sensitivity", d.repeat),
+            tracking: EnumParam::new("Tracking", d.tracking),
             glide: milliseconds("Glide", d.glide_s, 500.0),
             snap: BoolParam::new("Snap to semitone", d.snap),
 
@@ -647,13 +658,69 @@ fn set<P: Param>(setter: &ParamSetter, param: &P, value: P::Plain) {
     setter.end_set_parameter(param);
 }
 
+/// Depend on the bass, the player or the routing: not part of a preset.
+const NOT_IN_PRESETS: [&str; 8] =
+    ["sens", "gate", "repeat", "track", "dry", "midi", "midoct", "midbnd"];
+
 impl SynthParams {
+    fn sound_params(&self) -> impl Iterator<Item = (String, ParamPtr)> {
+        self.param_map()
+            .into_iter()
+            .filter(|(id, _, _)| !NOT_IN_PRESETS.contains(&id.as_str()))
+            .map(|(id, param, _)| (id, param))
+    }
+
+    /// The current sound, to save it as a preset.
+    pub fn sound(&self) -> Values {
+        self.sound_params()
+            // SAFETY: the pointers come from `self`, which is still borrowed.
+            .map(|(id, param)| (id, unsafe { param.unmodulated_plain_value() }))
+            .collect()
+    }
+
+    /// Normalized value of each parameter of a saved sound. Those it does not
+    /// know, being older than them, take their default value.
+    fn normalized(&self, sound: &Values) -> Vec<(ParamPtr, f32)> {
+        self.sound_params()
+            .map(|(id, param)| {
+                // SAFETY: as above.
+                let value = unsafe {
+                    match sound.get(&id).filter(|value| value.is_finite()) {
+                        Some(&plain) => param.preview_normalized(plain),
+                        None => param.default_normalized_value(),
+                    }
+                };
+                (param, value.clamp(0.0, 1.0))
+            })
+            .collect()
+    }
+
+    /// UI thread only.
+    pub fn load_sound(&self, setter: &ParamSetter, name: &str, sound: &Values) {
+        for (param, value) in self.normalized(sound) {
+            // SAFETY: as above, and each change is opened and closed.
+            unsafe {
+                setter.raw_context.raw_begin_set_parameter(param);
+                setter.raw_context.raw_set_parameter_normalized(param, value);
+                setter.raw_context.raw_end_set_parameter(param);
+            }
+        }
+        self.set_preset_name(name);
+    }
+
+    pub fn set_preset_name(&self, name: &str) {
+        if let Ok(mut current) = self.preset_name.write() {
+            *current = name.to_string();
+        }
+    }
+
     pub fn load_preset(&self, setter: &ParamSetter, preset: &Preset) {
         // Exhaustive on purpose: a new setting must be handled here to compile.
         let Settings {
             sensitivity: _,
             gate: _,
             repeat: _,
+            tracking: _,
             glide_s,
             snap,
             osc_a,
@@ -704,9 +771,7 @@ impl SynthParams {
         }
         set(setter, &self.dynamics, dynamics);
         set(setter, &self.synth_level, preset.synth_level);
-        if let Ok(mut name) = self.preset_name.write() {
-            *name = preset.name.to_string();
-        }
+        self.set_preset_name(preset.name);
     }
 
     /// Routes a source to a destination in the first free slot. Does nothing
@@ -737,6 +802,7 @@ impl SynthParams {
             sensitivity: self.sensitivity.smoothed.next_step(steps),
             gate: self.gate.smoothed.next_step(steps),
             repeat: self.repeat.value(),
+            tracking: self.tracking.value(),
             glide_s: self.glide.value() / 1000.0,
             snap: self.snap.value(),
             osc_a: self.osc_a.next(steps),
@@ -887,6 +953,7 @@ mod tests {
         }
         check::<Shape>();
         check::<FilterMode>();
+        check::<Tracking>();
         check::<DistortionMode>();
         check::<LfoShape>();
         check::<Source>();
@@ -911,5 +978,42 @@ mod tests {
         unique.sort();
         unique.dedup();
         assert_eq!(unique.len(), ids.len());
+    }
+
+    #[test]
+    fn a_saved_sound_comes_back_whole() {
+        let p = SynthParams::default();
+        let mut sound = p.sound();
+        for id in NOT_IN_PRESETS {
+            assert!(p.param_map().iter().any(|(other, _, _)| other == id), "{id} is gone");
+            assert!(!sound.contains_key(id), "{id} depends on the player");
+        }
+        // Far from the defaults, with every kind of parameter.
+        let changes =
+            [("cutoff", 1234.0), ("shape", 2.0), ("b_octave", -1.0), ("adamp", 1.0), ("glide", 80.0)];
+        for (id, value) in changes {
+            assert!(sound.insert(id.to_string(), value).is_some(), "{id} is not saved");
+        }
+        let normalized = p.normalized(&sound);
+        assert_eq!(normalized.len(), sound.len());
+        let ids: Vec<String> = p.sound_params().map(|(id, _)| id).collect();
+        for (id, (param, value)) in ids.iter().zip(normalized) {
+            let plain = unsafe { param.preview_plain(value) };
+            let expected = sound[id];
+            assert!((plain - expected).abs() <= 0.001 * expected.abs() + 1e-3, "{id}: {plain}");
+        }
+    }
+
+    #[test]
+    fn a_strange_sound_stays_in_range() {
+        let p = SynthParams::default();
+        let sound = [("cutoff", f32::NAN), ("sub", 99.0), ("shape", 50.0), ("gone", 1.0)]
+            .map(|(id, value)| (id.to_string(), value))
+            .into();
+        let defaults = p.normalized(&Values::new());
+        for ((_, value), (_, default)) in p.normalized(&sound).iter().zip(&defaults) {
+            assert!((0.0..=1.0).contains(value));
+            assert!((0.0..=1.0).contains(default));
+        }
     }
 }

@@ -3,7 +3,7 @@
 //! ported to other hardware.
 
 use crate::dsp::{
-    EnvelopeFollower, FilterMode, PitchTracker, Shape, Svf, SvfCoeffs, UnisonOscillator,
+    EnvelopeFollower, FilterMode, PitchTracker, Shape, Svf, SvfCoeffs, Tracking, UnisonOscillator,
 };
 use crate::effects::{
     Chorus, ChorusSettings, Distortion, DistortionMode, DistortionSettings,
@@ -57,6 +57,7 @@ pub struct Settings {
     pub gate: f32,
     /// How easily the same note played again is detected; 0 = never.
     pub repeat: f32,
+    pub tracking: Tracking,
     pub glide_s: f32,
     /// Snap to the nearest semitone (loses bends and vibrato).
     pub snap: bool,
@@ -96,6 +97,7 @@ impl Settings {
         sensitivity: 2.0,
         gate: 0.03,
         repeat: 0.5,
+        tracking: Tracking::Normal,
         glide_s: 0.01,
         snap: false,
         osc_a: OscSettings {
@@ -397,6 +399,7 @@ impl BassSynth {
     fn update_controls(&mut self, s: &Settings) {
         let dt = CONTROL_INTERVAL as f32 / self.sample_rate;
         self.tracker.set_repeat_sensitivity(s.repeat);
+        self.tracker.set_tracking(s.tracking);
 
         let time = if self.env > self.mod_env { s.env_attack_s } else { s.env_release_s };
         self.mod_env += (self.env - self.mod_env) * approach(dt, time);
@@ -986,6 +989,72 @@ mod tests {
             }
             signal.extend(pluck(73.42, 0.4, SR).iter().map(|x| x * gain));
             assert_eq!(started(&to_midi(&signal, false)), [28, 38], "gain {gain}");
+        }
+    }
+
+    /// Legato playing: the old string is muted 60 ms after the new one is
+    /// plucked. The blur between them must not start other notes.
+    #[test]
+    fn overlapping_notes_do_not_add_others() {
+        let hz = |note: u8| 440.0 * 2.0_f32.powf((note as f32 - 69.0) / 12.0);
+        for (from, to) in [(28, 33), (33, 40), (40, 45)] {
+            let (start, muted) = (12_000, 12_000 + 2_880);
+            let mut signal = pluck(hz(from), 0.5, SR);
+            for (i, x) in signal[muted..].iter_mut().enumerate() {
+                *x *= (-(i as f32) / 576.0).exp();
+            }
+            for (x, new) in signal[start..].iter_mut().zip(pluck(hz(to), 0.5, SR)) {
+                *x += new;
+            }
+            assert_eq!(started(&to_midi(&signal, false)), [from, to], "{from} to {to}");
+        }
+    }
+
+    #[test]
+    fn tracking_modes_trade_speed_for_tolerance() {
+        // Average time to find each open string, in seconds.
+        let lock_time = |tracking| {
+            let settings = Settings { tracking, ..Settings::DEFAULT };
+            let strings = [30.87, 41.2, 55.0, 73.42, 98.0];
+            let samples: usize = strings
+                .iter()
+                .map(|&freq| {
+                    let mut synth = BassSynth::new(SR);
+                    let found = pluck(freq, 0.5, SR).iter().position(|&x| {
+                        synth.process(x, &settings);
+                        synth.playing_note().is_some()
+                    });
+                    found.unwrap()
+                })
+                .sum();
+            samples as f32 / strings.len() as f32 / SR
+        };
+        let [fast, normal, tolerant] =
+            [Tracking::Fast, Tracking::Normal, Tracking::Tolerant].map(lock_time);
+        assert!(fast < normal - 0.003, "{fast} {normal}");
+        assert!(normal < tolerant && tolerant < normal + 0.01, "{normal} {tolerant}");
+    }
+
+    #[test]
+    fn every_tracking_mode_plays_separate_notes_once() {
+        for tracking in [Tracking::Fast, Tracking::Normal, Tracking::Tolerant] {
+            let mut synth = BassSynth::new(SR);
+            let mut midi = MidiConverter::new(SR);
+            let settings = Settings { tracking, ..Settings::DEFAULT };
+            let mut events = Vec::new();
+            for freq in [41.2, 55.0, 30.87, 98.0, 98.0, 73.42] {
+                let mut note = pluck(freq, 0.4, SR);
+                let muted = note.len() - 1_440;
+                for (i, x) in note[muted..].iter_mut().enumerate() {
+                    *x *= (-(i as f32) / 288.0).exp();
+                }
+                for x in note {
+                    synth.process(x, &settings);
+                    let (note, repeated) = (synth.playing_note(), synth.repeated());
+                    midi.process(note, repeated, synth.level(), false, |e| events.push(e));
+                }
+            }
+            assert_eq!(started(&events), [28, 33, 23, 43, 43, 38], "{tracking:?}");
         }
     }
 }

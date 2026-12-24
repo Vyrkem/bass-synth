@@ -17,6 +17,7 @@ mod params;
 pub mod presets;
 pub mod synth;
 mod ui;
+mod user_presets;
 
 use std::sync::Arc;
 
