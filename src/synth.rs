@@ -31,22 +31,26 @@ pub struct Settings {
     pub dynamics: f32,
 }
 
+impl Settings {
+    pub const DEFAULT: Self = Self {
+        sensitivity: 2.0,
+        gate: 0.03,
+        glide_s: 0.01,
+        snap: false,
+        shape: Shape::Saw,
+        octave: 0,
+        detune_cents: 8.0,
+        sub: 0.4,
+        cutoff_hz: 250.0,
+        resonance: 0.4,
+        env_amount: 0.6,
+        dynamics: 0.7,
+    };
+}
+
 impl Default for Settings {
     fn default() -> Self {
-        Self {
-            sensitivity: 2.0,
-            gate: 0.03,
-            glide_s: 0.01,
-            snap: false,
-            shape: Shape::Saw,
-            octave: 0,
-            detune_cents: 8.0,
-            sub: 0.4,
-            cutoff_hz: 250.0,
-            resonance: 0.4,
-            env_amount: 0.6,
-            dynamics: 0.7,
-        }
+        Self::DEFAULT
     }
 }
 
@@ -175,6 +179,7 @@ mod tests {
     use super::*;
 
     const SR: f32 = 48_000.0;
+    const TARGET_DB: f32 = -16.3;
 
     /// Rough plucked string: decaying harmonics, brighter at the attack.
     fn pluck(freq: f32, seconds: f32, sr: f32) -> Vec<f32> {
@@ -191,6 +196,29 @@ mod tests {
                 0.3 * sum
             })
             .collect()
+    }
+
+    #[test]
+    fn presets_have_matched_loudness() {
+        for preset in crate::presets::PRESETS {
+            // Average over the open strings, each note played for 0.5 s.
+            let mut energy = 0.0;
+            let mut peak = 0.0f32;
+            let mut count = 0;
+            for freq in [30.87, 41.2, 55.0, 73.42, 98.0] {
+                let mut synth = BassSynth::new(SR);
+                for x in pluck(freq, 0.5, SR) {
+                    let y = synth.process(x, &preset.settings) * preset.synth_level;
+                    assert!(y.is_finite());
+                    energy += y * y;
+                    peak = peak.max(y.abs());
+                    count += 1;
+                }
+            }
+            let rms_db = 10.0 * (energy / count as f32).log10();
+            println!("{}: {rms_db:.1} dB rms, peak {peak:.2}", preset.name);
+            assert!((rms_db - TARGET_DB).abs() < 0.5, "{} at {rms_db:.1} dB", preset.name);
+        }
     }
 
     fn midi(freq: f32) -> f32 {

@@ -8,6 +8,7 @@ use nih_plug::prelude::*;
 use nih_plug_egui::EguiState;
 
 use crate::dsp::Shape;
+use crate::presets::Preset;
 use crate::synth::Settings;
 
 #[derive(Enum, PartialEq, Eq, Debug, Clone, Copy)]
@@ -26,6 +27,16 @@ impl From<ShapeParam> for Shape {
             ShapeParam::Saw => Shape::Saw,
             ShapeParam::Square => Shape::Square,
             ShapeParam::Sine => Shape::Sine,
+        }
+    }
+}
+
+impl From<Shape> for ShapeParam {
+    fn from(value: Shape) -> Self {
+        match value {
+            Shape::Saw => ShapeParam::Saw,
+            Shape::Square => ShapeParam::Square,
+            Shape::Sine => ShapeParam::Sine,
         }
     }
 }
@@ -149,6 +160,43 @@ impl Default for SynthParams {
 }
 
 impl SynthParams {
+    /// Applies a preset through the host, so that it can be undone, saved and
+    /// automated like any manual change. UI thread only.
+    pub fn load_preset(&self, setter: &ParamSetter, preset: &Preset) {
+        fn set<P: Param>(setter: &ParamSetter, param: &P, value: P::Plain) {
+            setter.begin_set_parameter(param);
+            setter.set_parameter(param, value);
+            setter.end_set_parameter(param);
+        }
+
+        // Exhaustive on purpose: a new setting must be handled here to compile.
+        let Settings {
+            sensitivity: _,
+            gate: _,
+            glide_s,
+            snap,
+            shape,
+            octave,
+            detune_cents,
+            sub,
+            cutoff_hz,
+            resonance,
+            env_amount,
+            dynamics,
+        } = preset.settings;
+        set(setter, &self.glide, glide_s * 1000.0);
+        set(setter, &self.snap, snap);
+        set(setter, &self.shape, shape.into());
+        set(setter, &self.octave, octave);
+        set(setter, &self.detune, detune_cents);
+        set(setter, &self.sub, sub);
+        set(setter, &self.cutoff, cutoff_hz);
+        set(setter, &self.resonance, resonance);
+        set(setter, &self.env_amount, env_amount);
+        set(setter, &self.dynamics, dynamics);
+        set(setter, &self.synth_level, preset.synth_level);
+    }
+
     /// Advances the smoothers by one sample. Audio thread only.
     pub fn next_settings(&self) -> Settings {
         Settings {
@@ -180,6 +228,36 @@ impl Default for SynthStatus {
         Self {
             midi_note: AtomicI32::new(i32::MIN),
             level: AtomicF32::new(0.0),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::presets::PRESETS;
+
+    /// The host would silently clamp a preset value outside of its range.
+    #[test]
+    fn presets_fit_in_the_parameter_ranges() {
+        fn check(preset: &str, param: &FloatParam, value: f32) {
+            let kept = param.preview_plain(param.preview_normalized(value));
+            let name = param.name();
+            assert!((kept - value).abs() <= 0.01 * value.abs() + 1e-3, "{preset}/{name}: {value} -> {kept}");
+        }
+
+        let p = SynthParams::default();
+        for preset in &PRESETS {
+            let s = preset.settings;
+            check(preset.name, &p.glide, s.glide_s * 1000.0);
+            check(preset.name, &p.detune, s.detune_cents);
+            check(preset.name, &p.sub, s.sub);
+            check(preset.name, &p.cutoff, s.cutoff_hz);
+            check(preset.name, &p.resonance, s.resonance);
+            check(preset.name, &p.env_amount, s.env_amount);
+            check(preset.name, &p.dynamics, s.dynamics);
+            check(preset.name, &p.synth_level, preset.synth_level);
+            assert_eq!(p.octave.preview_plain(p.octave.preview_normalized(s.octave)), s.octave);
         }
     }
 }

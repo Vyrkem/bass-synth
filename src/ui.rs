@@ -7,6 +7,7 @@ use nih_plug::prelude::*;
 use nih_plug_egui::{create_egui_editor, egui, widgets::ParamSlider};
 
 use crate::params::{SynthParams, SynthStatus};
+use crate::presets::PRESETS;
 
 const NOTE_NAMES: [&str; 12] = [
     "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
@@ -23,6 +24,7 @@ pub fn create_editor(
         move |ctx, setter, _state| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 draw_status(ui, &status);
+                draw_presets(ui, setter, &params);
                 egui::ScrollArea::vertical().show(ui, |ui| draw_params(ui, setter, &params));
             });
         },
@@ -40,6 +42,18 @@ fn draw_status(ui: &mut egui::Ui, status: &SynthStatus) {
     ui.vertical_centered(|ui| {
         ui.label(egui::RichText::new(text).size(48.0).strong());
         ui.add(egui::ProgressBar::new(status.level.load(Ordering::Relaxed)).text("Input"));
+    });
+    ui.add_space(8.0);
+}
+
+fn draw_presets(ui: &mut egui::Ui, setter: &ParamSetter, params: &SynthParams) {
+    ui.horizontal(|ui| {
+        ui.strong("Presets");
+        for preset in &PRESETS {
+            if ui.button(preset.name).clicked() {
+                params.load_preset(setter, preset);
+            }
+        }
     });
     ui.add_space(8.0);
 }

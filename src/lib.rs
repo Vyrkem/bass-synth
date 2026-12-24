@@ -9,6 +9,7 @@
 
 pub mod dsp;
 mod params;
+pub mod presets;
 pub mod synth;
 mod ui;
 
