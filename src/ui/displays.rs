@@ -7,7 +7,7 @@ use nih_plug_egui::egui::{self, Color32, PointerButton, Pos2, Rect, Sense, Strok
 use super::{HISTORY, INSET, LINE, View, source_color};
 use crate::dsp::FilterMode;
 use crate::modulation::{Destination, LfoShape, Source};
-use crate::params::OscParams;
+use crate::params::{ChorusParams, OscParams};
 
 fn screen(ui: &mut Ui, size: Vec2, sense: Sense) -> (Rect, egui::Response) {
     let (rect, response) = ui.allocate_exact_size(size, sense);
@@ -65,6 +65,35 @@ pub fn oscillator(ui: &mut Ui, size: Vec2, view: &View, osc: &OscParams, is_a: b
         plot(ui, rect, Stroke::new(1.0_f32, color.gamma_multiply(0.3)), |x| level * wave(x, offset + 1.0));
     }
     plot(ui, rect, Stroke::new(1.8_f32, color), |x| level * wave(x, 0.0));
+}
+
+/// Output against input for both distorted bands; the high band is fainter.
+pub fn distortion(ui: &mut Ui, size: Vec2, view: &View, color: Color32) {
+    let (rect, _) = screen(ui, size, Sense::hover());
+    let d = &view.params.distortion;
+    let color = if d.on.value() { color } else { color.gamma_multiply(0.4) };
+    ui.painter().hline(rect.x_range(), rect.center().y, Stroke::new(1.0_f32, LINE));
+    ui.painter().vline(rect.center().x, rect.y_range(), Stroke::new(1.0_f32, LINE));
+    let curve = |amount: f32, stroke: Stroke| {
+        let mode = d.mode.value();
+        plot(ui, rect, stroke, |x| mode.shape(2.0 * x - 1.0, amount));
+    };
+    let high = view.live(&d.high, Destination::DistortionHigh);
+    let mid = view.live(&d.mid, Destination::DistortionMid);
+    curve(high, Stroke::new(1.2_f32, color.gamma_multiply(0.45)));
+    curve(mid, Stroke::new(1.8_f32, color));
+}
+
+/// Swing of the delay on the left and right channels over two seconds.
+pub fn chorus(ui: &mut Ui, size: Vec2, chorus: &ChorusParams, color: Color32) {
+    let (rect, _) = screen(ui, size, Sense::hover());
+    let color = if chorus.on.value() { color } else { color.gamma_multiply(0.4) };
+    let (rate, depth) = (chorus.rate.value(), chorus.depth.value());
+    for (channel, opacity) in [(0.0, 1.0), (0.25, 0.5)] {
+        plot(ui, rect, Stroke::new(1.8_f32, color.gamma_multiply(opacity)), |x| {
+            depth * LfoShape::Sine.value((2.0 * x * rate + channel).fract())
+        });
+    }
 }
 
 pub fn lfo(ui: &mut Ui, size: Vec2, shape: LfoShape, phase: f32, color: Color32) {

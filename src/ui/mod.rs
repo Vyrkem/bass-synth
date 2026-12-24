@@ -1,5 +1,5 @@
-//! Editor: oscillators and filter on top, modulation sources in the middle,
-//! matrix at the bottom. Sources are dragged onto the knobs they modulate.
+//! Editor: one tab per part of the synth, over the modulation sources, which
+//! stay visible to be dragged onto the knobs of any tab.
 
 mod displays;
 mod widgets;
@@ -26,6 +26,8 @@ pub const DIM: Color32 = Color32::from_rgb(146, 153, 166);
 pub const OSC_A: Color32 = Color32::from_rgb(94, 176, 255);
 pub const OSC_B: Color32 = Color32::from_rgb(186, 142, 255);
 pub const FILTER: Color32 = Color32::from_rgb(120, 220, 160);
+pub const DISTORTION: Color32 = Color32::from_rgb(255, 122, 92);
+pub const CHORUS: Color32 = Color32::from_rgb(122, 162, 255);
 pub const NEUTRAL: Color32 = Color32::from_rgb(196, 202, 212);
 
 pub fn source_color(source: Source) -> Color32 {
@@ -42,8 +44,18 @@ const HISTORY: usize = 160;
 const GAP: f32 = 8.0;
 const TITLE_HEIGHT: f32 = 22.0;
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Tab {
+    #[default]
+    Osc,
+    Fx,
+    Matrix,
+    Global,
+}
+
 #[derive(Default)]
 struct EditorMemory {
+    tab: Tab,
     envelope: VecDeque<f32>,
 }
 
@@ -124,21 +136,28 @@ fn apply_style(ctx: &egui::Context) {
     });
 }
 
-fn draw(ui: &mut Ui, view: &View, memory: &EditorMemory, note: i32, level: f32) {
-    let p = view.params;
+fn draw(ui: &mut Ui, view: &View, memory: &mut EditorMemory, note: i32, level: f32) {
     let full = Rect::from_min_size(
         ui.max_rect().min,
         vec2(EDITOR_SIZE.0 as f32, EDITOR_SIZE.1 as f32),
     )
     .shrink(GAP);
+    let rows = split_rows(full, &[40.0, 268.0, 152.0]);
 
-    let mut rows = split_rows(full, &[40.0, 268.0, 160.0, 142.0]).into_iter();
-    let mut next = |widths: &[f32]| split_columns(rows.next().unwrap(), widths);
+    draw_top_bar(ui, rows[0], view, &mut memory.tab, note, level);
+    match memory.tab {
+        Tab::Osc => draw_osc_tab(ui, rows[1], view),
+        Tab::Fx => draw_fx_tab(ui, rows[1], view),
+        Tab::Matrix => draw_matrix_tab(ui, rows[1], view),
+        Tab::Global => draw_global_tab(ui, rows[1], view),
+    }
+    // On every tab, so that sources can be dragged onto any knob.
+    draw_sources(ui, rows[2], view, memory);
+}
 
-    let top = next(&[964.0]);
-    draw_top_bar(ui, top[0], view, note, level);
-
-    let row = next(&[278.0, 278.0, 134.0, 250.0]);
+fn draw_osc_tab(ui: &mut Ui, rect: Rect, view: &View) {
+    let p = view.params;
+    let row = split_columns(rect, &[278.0, 278.0, 134.0, 250.0]);
     draw_oscillator(ui, row[0], view, "OSC A", OSC_A, &p.osc_a);
     draw_oscillator(ui, row[1], view, "OSC B", OSC_B, &p.osc_b);
     panel(ui, row[2], "MIX", NEUTRAL, |ui| {
@@ -151,11 +170,52 @@ fn draw(ui: &mut Ui, view: &View, memory: &EditorMemory, note: i32, level: f32) 
             knob(ui, view, &p.sub_octave, "Sub oct", OSC_A, Destination::None);
         });
         toggle(ui, view, &p.sub_direct, "Sub direct")
-            .on_hover_text("The sub skips drive and filter: clean, mono low end");
+            .on_hover_text("The sub skips drive, filter and effects: clean, mono low end");
     });
     draw_filter(ui, row[3], view);
+}
 
-    let row = next(&[278.0, 206.0, 206.0, 250.0]);
+fn draw_fx_tab(ui: &mut Ui, rect: Rect, view: &View) {
+    let row = split_columns(rect, &[572.0, 384.0]);
+    draw_distortion(ui, row[0], view);
+    draw_chorus(ui, row[1], view);
+}
+
+fn draw_matrix_tab(ui: &mut Ui, rect: Rect, view: &View) {
+    panel(ui, rect, "MATRIX", NEUTRAL, |ui| {
+        for slot in &view.params.mods {
+            draw_slot(ui, view, slot);
+        }
+    });
+}
+
+fn draw_global_tab(ui: &mut Ui, rect: Rect, view: &View) {
+    let p = view.params;
+    let row = split_columns(rect, &[478.0, 478.0]);
+    let option = |ui: &mut Ui, param: &BoolParam, label: &str, help: &str| {
+        toggle(ui, view, param, label);
+        ui.label(egui::RichText::new(help).size(12.0).color(DIM));
+        ui.add_space(12.0);
+    };
+    panel(ui, row[0], "TRACKING", NEUTRAL, |ui| {
+        ui.add_space(6.0);
+        option(ui, &p.snap, "Snap", "Plays exact semitones. Bends, slides and vibrato are lost.");
+    });
+    panel(ui, row[1], "MIDI", NEUTRAL, |ui| {
+        ui.add_space(6.0);
+        option(ui, &p.midi_out, "MIDI out", "Sends the notes you play to other instruments.");
+        option(
+            ui,
+            &p.midi_bend,
+            "Bends",
+            "Sends slides as pitch bend. Set the other synth to +/-2 semitones.",
+        );
+    });
+}
+
+fn draw_sources(ui: &mut Ui, rect: Rect, view: &View, memory: &EditorMemory) {
+    let p = view.params;
+    let row = split_columns(rect, &[278.0, 266.0, 266.0, 130.0]);
     let title = source_panel(ui, row[0], view, "ENVELOPE", Source::Envelope, |ui| {
         displays::envelope(ui, vec2(262.0, 44.0), &memory.envelope, p.gate.value());
         ui.horizontal(|ui| {
@@ -174,37 +234,12 @@ fn draw(ui: &mut Ui, view: &View, memory: &EditorMemory, note: i32, level: f32) 
     }
     panel(ui, row[3], "VOICE", NEUTRAL, |ui| {
         ui.horizontal(|ui| {
-            knob(ui, view, &p.glide, "Glide", NEUTRAL, Destination::None);
-            knob(ui, view, &p.dynamics, "Dynamics", NEUTRAL, Destination::None);
-        });
-        ui.horizontal(|ui| {
-            toggle(ui, view, &p.snap, "Snap")
-                .on_hover_text("Snaps to the nearest semitone: no bends or vibrato");
-            toggle(ui, view, &p.midi_out, "MIDI out")
-                .on_hover_text("Sends the notes you play to other instruments");
-            toggle(ui, view, &p.midi_bend, "Bends")
-                .on_hover_text("MIDI pitch bend. Set the other synth to +/-2 semitones");
-        });
-    });
-
-    let row = next(&[706.0, 250.0]);
-    panel(ui, row[0], "MATRIX", NEUTRAL, |ui| {
-        ui.horizontal(|ui| {
-            for half in p.mods.chunks(SLOT_COUNT / 2) {
-                ui.vertical(|ui| {
-                    for slot in half {
-                        draw_slot(ui, view, slot);
-                    }
-                });
-                ui.add_space(8.0);
-            }
-        });
-    });
-    panel(ui, row[1], "OUTPUT", NEUTRAL, |ui| {
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
             knob(ui, view, &p.synth_level, "Synth", NEUTRAL, Destination::Volume);
             knob(ui, view, &p.dry_level, "Dry", NEUTRAL, Destination::None);
+        });
+        ui.horizontal(|ui| {
+            knob(ui, view, &p.glide, "Glide", NEUTRAL, Destination::None);
+            knob(ui, view, &p.dynamics, "Dynamics", NEUTRAL, Destination::None);
         });
     });
 }
@@ -267,7 +302,14 @@ fn source_panel(
     chip
 }
 
-fn draw_top_bar(ui: &mut Ui, rect: Rect, view: &View, note: i32, level: f32) {
+fn draw_top_bar(
+    ui: &mut Ui,
+    rect: Rect,
+    view: &View,
+    tab: &mut Tab,
+    note: i32,
+    level: f32,
+) {
     const NOTE_NAMES: [&str; 12] =
         ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
 
@@ -312,7 +354,10 @@ fn draw_top_bar(ui: &mut Ui, rect: Rect, view: &View, note: i32, level: f32) {
         TEXT,
     );
 
-    let browser = Rect::from_center_size(rect.center() - vec2(20.0, 0.0), vec2(270.0, 26.0));
+    let tabs = Rect::from_min_size(rect.left_top() + vec2(136.0, 0.0), vec2(272.0, rect.height()));
+    draw_tabs(ui, tabs, view, tab);
+
+    let browser = Rect::from_center_size(rect.left_center() + vec2(556.0, 0.0), vec2(250.0, 26.0));
     ui.allocate_new_ui(egui::UiBuilder::new().id_salt("presets").max_rect(browser), |ui| {
         ui.horizontal_centered(|ui| {
             let current = view.params.preset_name.read().map(|n| n.clone()).unwrap_or_default();
@@ -324,7 +369,7 @@ fn draw_top_bar(ui: &mut Ui, rect: Rect, view: &View, note: i32, level: f32) {
             }
             egui::ComboBox::from_id_salt("preset")
                 .selected_text(&current)
-                .width(190.0)
+                .width(170.0)
                 .height(400.0)
                 .show_ui(ui, |ui| {
                     for (i, preset) in PRESETS.iter().enumerate() {
@@ -338,6 +383,46 @@ fn draw_top_bar(ui: &mut Ui, rect: Rect, view: &View, note: i32, level: f32) {
             }
         });
     });
+}
+
+fn draw_tabs(ui: &mut Ui, rect: Rect, view: &View, current: &mut Tab) {
+    let p = view.params;
+    let effects = [&p.distortion.on, &p.chorus.on].iter().filter(|on| on.value()).count();
+    let routed = view
+        .slots
+        .iter()
+        .filter(|s| s.source != Source::None && s.destination != Destination::None)
+        .count();
+    let dragging = egui::DragAndDrop::has_payload_of_type::<Source>(ui.ctx());
+
+    // The number tells what is active on a tab without opening it.
+    let tabs = [
+        (Tab::Osc, "OSC", 0),
+        (Tab::Fx, "FX", effects),
+        (Tab::Matrix, "MATRIX", routed),
+        (Tab::Global, "GLOBAL", 0),
+    ];
+    for (rect, (tab, name, active)) in split_columns(rect, &[52.0, 52.0, 78.0, 66.0]).into_iter().zip(tabs) {
+        let response = ui.interact(rect, ui.id().with(("tab", name)), Sense::click());
+        // Hovering with a source in hand opens the tab, to drop it there.
+        if response.clicked() || (dragging && response.contains_pointer()) {
+            *current = tab;
+        }
+        let selected = *current == tab;
+        let color = if selected || response.hovered() { TEXT } else { DIM };
+        let text = if active > 0 { format!("{name} {active}") } else { name.to_string() };
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            text,
+            FontId::proportional(13.0),
+            color,
+        );
+        if selected {
+            let line = Rect::from_min_max(pos2(rect.left(), rect.bottom() - 3.0), rect.max);
+            ui.painter().rect_filled(line, 1.0, OSC_A);
+        }
+    }
 }
 
 fn draw_oscillator(ui: &mut Ui, rect: Rect, view: &View, title: &str, color: Color32, osc: &OscParams) {
@@ -382,17 +467,55 @@ fn draw_filter(ui: &mut Ui, rect: Rect, view: &View) {
     });
 }
 
+fn draw_distortion(ui: &mut Ui, rect: Rect, view: &View) {
+    let d = &view.params.distortion;
+    panel(ui, rect, "DISTORTION", DISTORTION, |ui| {
+        ui.horizontal(|ui| {
+            displays::distortion(ui, vec2(280.0, 228.0), view, DISTORTION);
+            ui.add_space(8.0);
+            ui.vertical(|ui| {
+                toggle(ui, view, &d.on, "On");
+                ui.add_space(8.0);
+                choice_row(ui, view, &d.mode, 252.0, DISTORTION);
+                ui.add_space(16.0);
+                ui.horizontal(|ui| {
+                    knob(ui, view, &d.mid, "Mid", DISTORTION, Destination::DistortionMid);
+                    knob(ui, view, &d.high, "High", DISTORTION, Destination::DistortionHigh);
+                    knob(ui, view, &d.low_split, "Low split", DISTORTION, Destination::None)
+                        .on_hover_text("Everything below stays clean");
+                    knob(ui, view, &d.high_split, "High split", DISTORTION, Destination::None);
+                });
+            });
+        });
+    });
+}
+
+fn draw_chorus(ui: &mut Ui, rect: Rect, view: &View) {
+    let c = &view.params.chorus;
+    panel(ui, rect, "CHORUS", CHORUS, |ui| {
+        displays::chorus(ui, vec2(368.0, 100.0), c, CHORUS);
+        ui.add_space(8.0);
+        toggle(ui, view, &c.on, "On");
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            knob(ui, view, &c.rate, "Rate", CHORUS, Destination::None);
+            knob(ui, view, &c.depth, "Depth", CHORUS, Destination::None);
+            knob(ui, view, &c.mix, "Mix", CHORUS, Destination::ChorusMix);
+        });
+    });
+}
+
 fn draw_lfo(ui: &mut Ui, rect: Rect, view: &View, index: usize, source: Source, lfo: &LfoParams) {
     let color = source_color(source);
     let rate = [Destination::Lfo1Rate, Destination::Lfo2Rate][index];
     let title = ["LFO 1", "LFO 2"][index];
     source_panel(ui, rect, view, title, source, |ui| {
-        displays::lfo(ui, vec2(190.0, 44.0), lfo.shape.value(), view.lfo_phases[index], color);
+        displays::lfo(ui, vec2(250.0, 44.0), lfo.shape.value(), view.lfo_phases[index], color);
         ui.horizontal(|ui| {
             knob(ui, view, &lfo.rate, "Rate", color, rate);
             ui.vertical(|ui| {
-                combo(ui, view, &lfo.shape, 112.0);
-                combo(ui, view, &lfo.sync, 112.0).on_hover_text("Lock to the project tempo");
+                combo(ui, view, &lfo.shape, 170.0);
+                combo(ui, view, &lfo.sync, 170.0).on_hover_text("Lock to the project tempo");
                 toggle(ui, view, &lfo.retrigger, "Retrigger")
                     .on_hover_text("Restart on each new note");
             });
@@ -402,10 +525,11 @@ fn draw_lfo(ui: &mut Ui, rect: Rect, view: &View, index: usize, source: Source, 
 
 fn draw_slot(ui: &mut Ui, view: &View, slot: &SlotParams) {
     ui.horizontal(|ui| {
-        combo(ui, view, &slot.source, 84.0);
-        amount_bar(ui, view, &slot.amount, vec2(110.0, 18.0), source_color(slot.source.value()));
-        combo(ui, view, &slot.destination, 98.0);
-        let clear = ui.add_sized([20.0, 18.0], egui::Button::new("x").sense(Sense::click()));
+        ui.spacing_mut().interact_size.y = 24.0;
+        combo(ui, view, &slot.source, 160.0);
+        amount_bar(ui, view, &slot.amount, vec2(500.0, 24.0), source_color(slot.source.value()));
+        combo(ui, view, &slot.destination, 180.0);
+        let clear = ui.add_sized([24.0, 24.0], egui::Button::new("x").sense(Sense::click()));
         if clear.on_hover_text("Clear").clicked() {
             slot.load(view.setter, Slot::EMPTY);
         }

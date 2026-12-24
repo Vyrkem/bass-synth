@@ -43,13 +43,25 @@ pub struct Svf {
 }
 
 impl Svf {
-    pub fn process(&mut self, input: f32, c: &SvfCoeffs, mode: FilterMode) -> f32 {
+    /// Returns the band-pass and low-pass outputs.
+    fn step(&mut self, input: f32, c: &SvfCoeffs) -> (f32, f32) {
         let a2 = c.g * c.a1;
         let v3 = input - self.ic2;
         let band = c.a1 * self.ic1 + a2 * v3;
         let low = self.ic2 + a2 * self.ic1 + c.g * a2 * v3;
         self.ic1 = 2.0 * band - self.ic1;
         self.ic2 = 2.0 * low - self.ic2;
+        (band, low)
+    }
+
+    /// Changes the phase only.
+    pub fn allpass(&mut self, input: f32, c: &SvfCoeffs) -> f32 {
+        let (band, _) = self.step(input, c);
+        input - 2.0 * c.k * band
+    }
+
+    pub fn process(&mut self, input: f32, c: &SvfCoeffs, mode: FilterMode) -> f32 {
+        let (band, low) = self.step(input, c);
         match mode {
             FilterMode::Lowpass => low,
             FilterMode::Bandpass => c.k * band,
@@ -211,7 +223,8 @@ const ANALYSIS_RATE_HZ: f32 = 6000.0;
 const ANTI_ALIAS_HZ: f32 = 1000.0;
 /// Below the low B of a 5-string (30.9 Hz).
 const MIN_FREQ_HZ: f32 = 28.0;
-const MAX_FREQ_HZ: f32 = 500.0;
+/// Covers the natural harmonics above the last fret.
+const MAX_FREQ_HZ: f32 = 800.0;
 /// Length of signal compared with its delayed copy.
 const WINDOW_S: f32 = 0.030;
 /// Decimated samples between two analyses (~2.7 ms).
@@ -221,6 +234,37 @@ const YIN_THRESHOLD: f32 = 0.15;
 /// Higher = fewer glitches, but one more hop of latency each.
 const CONFIRMATIONS: u32 = 3;
 const SAME_NOTE_SEMITONES: f32 = 0.5;
+
+/// A YIN dip this deep is trusted at once; shallower ones are averaged, which
+/// steadies the end of the notes, where hum and noise catch up.
+const CLEAN_DIP: f32 = 0.03;
+const SLOWEST_FOLLOW: f32 = 0.08;
+
+/// Level rise over the recent minimum that counts as a new attack.
+const ATTACK_RATIO: f32 = 1.5;
+const VALLEY_RISE_S: f32 = 0.15;
+/// How long an attack makes a new note plausible.
+const ATTACK_S: f32 = 0.15;
+/// Without attack, below this fraction of the note's peak, another pitch is
+/// hum or another string heard behind a finished note, not a new note.
+const FADED: f32 = 0.25;
+const PEAK_DECAY_S: f32 = 2.0;
+/// The note is over once another pitch has been heard this long behind it.
+const OVER_S: f32 = 0.03;
+
+/// Behind a faded note, an attack must also exceed the average level by this
+/// much. Two tones beating against each other peak at 1.41 times their
+/// average at most, so hum beating with a dying string is not an attack.
+const EMERGE_RATIO: f32 = 1.6;
+const AVERAGE_S: f32 = 0.15;
+/// Doubtful estimates may not move a note further than this.
+const DOUBTFUL_DRIFT_SEMITONES: f32 = 0.25;
+
+/// When a new note rings over an old one, no dip is deep. Past this delay
+/// after the attack, settle for the best dip that is not the old note.
+const MIXED_DELAY_S: f32 = 0.05;
+const MIXED_THRESHOLD: f32 = 0.5;
+const MIXED_CONFIRMATIONS: u32 = 6;
 
 /// Low-latency monophonic pitch tracker, cheap enough for the audio thread.
 pub struct PitchTracker {
@@ -242,6 +286,24 @@ pub struct PitchTracker {
     candidate: f32,
     confirmations: u32,
     current: Option<f32>,
+    /// Last estimate of this note worth trusting.
+    anchor: f32,
+
+    level: f32,
+    peak: f32,
+    valley: f32,
+    /// Seconds since the last attack.
+    since_attack: f32,
+    /// Seconds without any clear pitch.
+    unclear_for: f32,
+    /// Seconds during which another pitch was refused.
+    refused_for: f32,
+    /// The note has faded into something else: wait for an attack.
+    over: bool,
+    /// Mean square of the level.
+    average_power: f32,
+    /// `detect_mixed` has already found a note since the last attack.
+    mixed_found: bool,
 }
 
 impl PitchTracker {
@@ -267,6 +329,16 @@ impl PitchTracker {
             candidate: 0.0,
             confirmations: 0,
             current: None,
+            anchor: 0.0,
+            level: 0.0,
+            peak: 0.0,
+            valley: 0.0,
+            since_attack: 0.0,
+            unclear_for: 0.0,
+            refused_for: 0.0,
+            over: false,
+            average_power: 0.0,
+            mixed_found: false,
         }
     }
 
@@ -280,6 +352,14 @@ impl PitchTracker {
     pub fn forget_note(&mut self) {
         self.current = None;
         self.confirmations = 0;
+        self.peak = 0.0;
+        self.valley = 0.0;
+        self.since_attack = 0.0;
+        self.unclear_for = 0.0;
+        self.refused_for = 0.0;
+        self.over = false;
+        self.average_power = 0.0;
+        self.mixed_found = false;
     }
 
     /// Feeds one full-rate sample; returns the note currently held, in Hz.
@@ -299,21 +379,78 @@ impl PitchTracker {
             self.hop_count += 1;
             if self.hop_count >= HOP {
                 self.hop_count = 0;
-                if let Some(freq) = self.detect() {
-                    self.confirm(freq);
-                }
+                self.analyze();
             }
         }
         self.current
     }
 
+    fn analyze(&mut self) {
+        let elapsed = (HOP * self.decimation) as f32 / self.sample_rate;
+        self.follow_level(elapsed);
+
+        // Always run: it also fills `diff` for `detect_mixed`.
+        let clear = self.detect();
+        if self.over {
+            return;
+        }
+        if let Some((freq, dip)) = clear {
+            self.unclear_for = 0.0;
+            self.confirm(freq, dip, CONFIRMATIONS, elapsed);
+        } else {
+            self.unclear_for += elapsed;
+            let attacked = (MIXED_DELAY_S..ATTACK_S).contains(&self.since_attack);
+            // Only over a held note: alone, an unclear sound is a dead note.
+            if self.current.is_some()
+                && attacked
+                && !self.mixed_found
+                && self.unclear_for >= MIXED_DELAY_S
+                && let Some(freq) = self.detect_mixed()
+            {
+                let before = self.current;
+                self.confirm(freq, MIXED_THRESHOLD, MIXED_CONFIRMATIONS, elapsed);
+                self.mixed_found = self.current != before;
+            }
+        }
+    }
+
+    /// Tracks the level of the analyzed signal, to tell attacks from tails.
+    fn follow_level(&mut self, elapsed: f32) {
+        let end = self.write_pos + self.len;
+        let recent = &self.history[end - self.window..end];
+        let level = (recent.iter().map(|x| x * x).sum::<f32>() / recent.len() as f32).sqrt();
+
+        self.since_attack += elapsed;
+        let faded = self.over || level < self.peak * FADED;
+        let emerges = !faded || level > self.average_power.sqrt() * EMERGE_RATIO;
+        self.average_power += (level * level - self.average_power) * (elapsed / AVERAGE_S);
+        if level > self.valley * ATTACK_RATIO && emerges {
+            self.since_attack = 0.0;
+            self.mixed_found = false;
+            // Rearm, so that one attack is only counted once.
+            self.valley = level;
+            if self.over {
+                self.over = false;
+                self.current = None;
+                self.confirmations = 0;
+                self.peak = 0.0;
+            }
+        } else if level < self.valley {
+            self.valley = level;
+        } else {
+            self.valley += (level - self.valley) * (elapsed / VALLEY_RISE_S);
+        }
+        self.peak = level.max(self.peak * (1.0 - elapsed / PEAK_DECAY_S));
+        self.level = level;
+    }
+
     /// YIN (de Cheveigné & Kawahara 2002) anchored on the newest samples, so
-    /// that high notes lock faster than low ones.
-    fn detect(&mut self) -> Option<f32> {
+    /// that high notes lock faster than low ones. Returns the frequency and
+    /// the depth of the dip (0 = perfectly periodic).
+    fn detect(&mut self) -> Option<(f32, f32)> {
         let x = &self.history[self.write_pos..self.write_pos + self.len];
         let recent = &x[self.len - self.window..];
         let tau_max = self.diff.len() - 1;
-        let rate = self.sample_rate / self.decimation as f32;
 
         // Cumulative mean normalized difference.
         self.diff[0] = 1.0;
@@ -327,8 +464,7 @@ impl PitchTracker {
         }
 
         // First dip below the threshold, followed down to its minimum.
-        let tau_min = ((rate / MAX_FREQ_HZ) as usize).max(2);
-        let mut tau = (tau_min..tau_max).find(|&t| self.diff[t] < YIN_THRESHOLD)?;
+        let mut tau = (self.tau_min()..tau_max).find(|&t| self.diff[t] < YIN_THRESHOLD)?;
         while tau < tau_max && self.diff[tau + 1] < self.diff[tau] {
             tau += 1;
         }
@@ -336,6 +472,26 @@ impl PitchTracker {
             return None;
         }
 
+        Some((self.refine(tau), self.diff[tau]))
+    }
+
+    /// Deepest dip that is not the note already held.
+    fn detect_mixed(&self) -> Option<f32> {
+        let d = &self.diff;
+        (self.tau_min()..d.len() - 1)
+            .filter(|&t| d[t] < MIXED_THRESHOLD && d[t] <= d[t - 1] && d[t] < d[t + 1])
+            .map(|t| (self.refine(t), d[t]))
+            .filter(|&(freq, _)| self.current.is_none_or(|held| !same_note(freq, held)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(freq, _)| freq)
+    }
+
+    fn tau_min(&self) -> usize {
+        ((self.sample_rate / self.decimation as f32 / MAX_FREQ_HZ) as usize).max(2)
+    }
+
+    /// Frequency of the dip at `tau`.
+    fn refine(&self, tau: usize) -> f32 {
         // Parabolic interpolation: essential at this low rate, where one
         // sample of period is more than a semitone on high notes.
         let (a, b, c) = (self.diff[tau - 1], self.diff[tau], self.diff[tau + 1]);
@@ -345,28 +501,67 @@ impl PitchTracker {
         } else {
             0.0
         };
-        Some(rate / (tau as f32 + offset))
+        self.sample_rate / self.decimation as f32 / (tau as f32 + offset)
     }
 
     /// Follows small moves (bends, vibrato) at once, but asks for several
     /// agreeing estimates before jumping, which rejects octave glitches.
-    fn confirm(&mut self, freq: f32) {
-        let near = |other: f32| (12.0 * (freq / other).log2()).abs() < SAME_NOTE_SEMITONES;
+    fn confirm(&mut self, freq: f32, dip: f32, required: u32, elapsed: f32) {
+        // 0 = trust this estimate fully, 1 = barely.
+        let shallow = (dip - CLEAN_DIP) / (YIN_THRESHOLD - CLEAN_DIP);
+        let quiet = 2.0 - self.level / (self.peak * FADED);
+        let doubt = shallow.max(quiet).clamp(0.0, 1.0);
+        // A doubtful estimate must be further away to be another note, but
+        // never as far as the next fret.
+        let reach = SAME_NOTE_SEMITONES + 0.3 * doubt;
 
-        if self.current.is_some_and(near) {
-            self.current = Some(freq);
+        if let Some(held) = self.current.filter(|&held| semitones(freq, held) < reach) {
+            let follow = 1.0 + (SLOWEST_FOLLOW - 1.0) * doubt;
+            let moved = held + (freq - held) * follow;
+            if doubt < 0.5 {
+                self.anchor = moved;
+            }
+            // Doubtful estimates must not walk away, step by step.
+            if doubt < 0.5 || semitones(moved, self.anchor) < DOUBTFUL_DRIFT_SEMITONES {
+                self.current = Some(moved);
+            }
             self.confirmations = 0;
+            self.refused_for = 0.0;
             return;
         }
-        if self.confirmations > 0 && near(self.candidate) {
+
+        let faded = self.level < self.peak * FADED && self.since_attack > ATTACK_S;
+        if self.current.is_some() && faded {
+            self.confirmations = 0;
+            self.refused_for += elapsed;
+            if self.refused_for >= OVER_S {
+                self.over = true;
+                self.current = None;
+            }
+            return;
+        }
+
+        if self.confirmations > 0 && same_note(freq, self.candidate) {
             self.confirmations += 1;
         } else {
             self.confirmations = 1;
         }
         self.candidate = freq;
-        if self.confirmations >= CONFIRMATIONS {
+        if self.confirmations >= required {
             self.current = Some(freq);
+            self.anchor = freq;
             self.confirmations = 0;
+            self.refused_for = 0.0;
+            self.peak = self.level;
         }
     }
+}
+
+/// Distance between two frequencies.
+fn semitones(a: f32, b: f32) -> f32 {
+    (12.0 * (a / b).log2()).abs()
+}
+
+fn same_note(a: f32, b: f32) -> bool {
+    semitones(a, b) < SAME_NOTE_SEMITONES
 }

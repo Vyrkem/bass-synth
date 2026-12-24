@@ -8,11 +8,12 @@ use nih_plug::prelude::*;
 use nih_plug_egui::EguiState;
 
 use crate::dsp::{FilterMode, MAX_UNISON, Shape};
+use crate::effects::{ChorusSettings, DistortionMode, DistortionSettings};
 use crate::modulation::{Destination, LfoShape, SLOT_COUNT, SOURCE_COUNT, Slot, Source};
 use crate::presets::Preset;
 use crate::synth::{BassSynth, LfoSettings, OscSettings, Settings};
 
-pub const EDITOR_SIZE: (u32, u32) = (980, 650);
+pub const EDITOR_SIZE: (u32, u32) = (980, 492);
 
 // ─── Enums ─────────────────────────────────────────────────────────────────
 
@@ -52,6 +53,12 @@ param_enum!(FilterMode {
     Notch = "notch", "Notch";
 });
 
+param_enum!(DistortionMode {
+    Soft = "soft", "Soft";
+    Hard = "hard", "Hard";
+    Fold = "fold", "Fold";
+});
+
 param_enum!(LfoShape {
     Sine = "sine", "Sine";
     Triangle = "triangle", "Triangle";
@@ -85,6 +92,9 @@ param_enum!(Destination {
     Lfo1Rate = "lfo1-rate", "LFO 1 Rate";
     Lfo2Rate = "lfo2-rate", "LFO 2 Rate";
     Volume = "volume", "Volume";
+    DistortionMid = "dist-mid", "Dist Mid";
+    DistortionHigh = "dist-high", "Dist High";
+    ChorusMix = "chorus-mix", "Chorus Mix";
 });
 
 /// LFO rate: free, or locked to the tempo of the project.
@@ -153,6 +163,14 @@ fn milliseconds(name: impl Into<String>, default_s: f32, max: f32) -> FloatParam
     FloatParam::new(name, default_s * 1000.0, FloatRange::Skewed { min: 0.0, max, factor })
         .with_unit(" ms")
         .with_step_size(0.1)
+}
+
+fn hertz(name: impl Into<String>, default: f32, min: f32, max: f32) -> FloatParam {
+    let factor = FloatRange::skew_factor(-2.0);
+    FloatParam::new(name, default, FloatRange::Skewed { min, max, factor })
+        .with_smoother(SmoothingStyle::Logarithmic(20.0))
+        .with_value_to_string(formatters::v2s_f32_hz_then_khz(0))
+        .with_string_to_value(formatters::s2v_f32_hz_then_khz())
 }
 
 fn decibels(name: &str, default_gain: f32, min_db: f32, max_db: f32) -> FloatParam {
@@ -344,12 +362,111 @@ impl SlotParams {
     }
 }
 
+#[derive(Params)]
+pub struct DistortionParams {
+    #[id = "diston"]
+    pub on: BoolParam,
+    #[id = "dmode"]
+    pub mode: EnumParam<DistortionMode>,
+    #[id = "dmid"]
+    pub mid: FloatParam,
+    #[id = "dhigh"]
+    pub high: FloatParam,
+    #[id = "dsplit"]
+    pub low_split: FloatParam,
+    #[id = "dsplt2"]
+    pub high_split: FloatParam,
+}
+
+impl DistortionParams {
+    fn new(d: &DistortionSettings) -> Self {
+        Self {
+            on: BoolParam::new("Distortion", d.on),
+            mode: EnumParam::new("Distortion mode", d.mode),
+            mid: percent("Distortion mid", d.mid),
+            high: percent("Distortion high", d.high),
+            // The ranges do not overlap: the mid band always exists.
+            low_split: hertz("Distortion low split", d.low_split_hz, 60.0, 600.0),
+            high_split: hertz("Distortion high split", d.high_split_hz, 800.0, 6000.0),
+        }
+    }
+
+    fn next(&self, steps: u32) -> DistortionSettings {
+        DistortionSettings {
+            on: self.on.value(),
+            mode: self.mode.value(),
+            mid: self.mid.smoothed.next_step(steps),
+            high: self.high.smoothed.next_step(steps),
+            low_split_hz: self.low_split.smoothed.next_step(steps),
+            high_split_hz: self.high_split.smoothed.next_step(steps),
+        }
+    }
+
+    fn load(&self, setter: &ParamSetter, distortion: DistortionSettings) {
+        let DistortionSettings { on, mode, mid, high, low_split_hz, high_split_hz } = distortion;
+        set(setter, &self.on, on);
+        set(setter, &self.mode, mode);
+        set(setter, &self.mid, mid);
+        set(setter, &self.high, high);
+        set(setter, &self.low_split, low_split_hz);
+        set(setter, &self.high_split, high_split_hz);
+    }
+}
+
+#[derive(Params)]
+pub struct ChorusParams {
+    #[id = "choon"]
+    pub on: BoolParam,
+    #[id = "chrate"]
+    pub rate: FloatParam,
+    #[id = "chdep"]
+    pub depth: FloatParam,
+    #[id = "chmix"]
+    pub mix: FloatParam,
+}
+
+impl ChorusParams {
+    fn new(d: &ChorusSettings) -> Self {
+        let factor = FloatRange::skew_factor(-1.0);
+        Self {
+            on: BoolParam::new("Chorus", d.on),
+            rate: FloatParam::new(
+                "Chorus rate",
+                d.rate_hz,
+                FloatRange::Skewed { min: 0.05, max: 5.0, factor },
+            )
+            .with_unit(" Hz")
+            .with_value_to_string(formatters::v2s_f32_rounded(2)),
+            depth: percent("Chorus depth", d.depth),
+            mix: percent("Chorus mix", d.mix),
+        }
+    }
+
+    fn next(&self, steps: u32) -> ChorusSettings {
+        ChorusSettings {
+            on: self.on.value(),
+            rate_hz: self.rate.value(),
+            depth: self.depth.smoothed.next_step(steps),
+            mix: self.mix.smoothed.next_step(steps),
+        }
+    }
+
+    fn load(&self, setter: &ParamSetter, chorus: ChorusSettings) {
+        let ChorusSettings { on, rate_hz, depth, mix } = chorus;
+        set(setter, &self.on, on);
+        set(setter, &self.rate, rate_hz);
+        set(setter, &self.depth, depth);
+        set(setter, &self.mix, mix);
+    }
+}
+
 // ─── All parameters ────────────────────────────────────────────────────────
 
 #[derive(Params)]
 pub struct SynthParams {
-    // Not "editor-state": the prototype saved a smaller window under that key.
-    #[persist = "editor-state-2"]
+    // The window size is saved in projects: change the key along with
+    // `EDITOR_SIZE`, or old projects open a window too small.
+    #[persist = "editor-state-4"]
     pub editor_state: Arc<EguiState>,
     /// Name of the last preset loaded, for display.
     #[persist = "preset"]
@@ -390,6 +507,11 @@ pub struct SynthParams {
     pub resonance: FloatParam,
     #[id = "envamt"]
     pub env_amount: FloatParam,
+
+    #[nested(group = "Distortion")]
+    pub distortion: DistortionParams,
+    #[nested(group = "Chorus")]
+    pub chorus: ChorusParams,
 
     #[id = "envatk"]
     pub env_attack: FloatParam,
@@ -439,20 +561,12 @@ impl Default for SynthParams {
 
             drive: percent("Drive", d.drive),
             filter_mode: EnumParam::new("Filter mode", d.filter_mode),
-            cutoff: FloatParam::new(
-                "Cutoff",
-                d.cutoff_hz,
-                FloatRange::Skewed {
-                    min: 40.0,
-                    max: 12_000.0,
-                    factor: FloatRange::skew_factor(-2.0),
-                },
-            )
-            .with_smoother(SmoothingStyle::Logarithmic(20.0))
-            .with_value_to_string(formatters::v2s_f32_hz_then_khz(0))
-            .with_string_to_value(formatters::s2v_f32_hz_then_khz()),
+            cutoff: hertz("Cutoff", d.cutoff_hz, 40.0, 12_000.0),
             resonance: percent("Resonance", d.resonance),
             env_amount: percent("Touch > filter", d.env_amount),
+
+            distortion: DistortionParams::new(&d.distortion),
+            chorus: ChorusParams::new(&d.chorus),
 
             env_attack: milliseconds("Envelope attack", d.env_attack_s, 1000.0),
             env_release: milliseconds("Envelope release", d.env_release_s, 3000.0),
@@ -498,6 +612,8 @@ impl SynthParams {
             cutoff_hz,
             resonance,
             env_amount,
+            distortion,
+            chorus,
             env_attack_s,
             env_release_s,
             lfos,
@@ -518,6 +634,8 @@ impl SynthParams {
         set(setter, &self.cutoff, cutoff_hz);
         set(setter, &self.resonance, resonance);
         set(setter, &self.env_amount, env_amount);
+        self.distortion.load(setter, distortion);
+        self.chorus.load(setter, chorus);
         set(setter, &self.env_attack, env_attack_s * 1000.0);
         set(setter, &self.env_release, env_release_s * 1000.0);
         for (params, lfo) in self.lfos.iter().zip(lfos) {
@@ -574,6 +692,8 @@ impl SynthParams {
             cutoff_hz: self.cutoff.smoothed.next_step(steps),
             resonance: self.resonance.smoothed.next_step(steps),
             env_amount: self.env_amount.smoothed.next_step(steps),
+            distortion: self.distortion.next(steps),
+            chorus: self.chorus.next(steps),
             env_attack_s: self.env_attack.value() / 1000.0,
             env_release_s: self.env_release.value() / 1000.0,
             lfos: std::array::from_fn(|i| self.lfos[i].next(steps, tempo)),
@@ -671,6 +791,13 @@ mod tests {
                 (&p.cutoff, s.cutoff_hz),
                 (&p.resonance, s.resonance),
                 (&p.env_amount, s.env_amount),
+                (&p.distortion.mid, s.distortion.mid),
+                (&p.distortion.high, s.distortion.high),
+                (&p.distortion.low_split, s.distortion.low_split_hz),
+                (&p.distortion.high_split, s.distortion.high_split_hz),
+                (&p.chorus.rate, s.chorus.rate_hz),
+                (&p.chorus.depth, s.chorus.depth),
+                (&p.chorus.mix, s.chorus.mix),
                 (&p.env_attack, s.env_attack_s * 1000.0),
                 (&p.env_release, s.env_release_s * 1000.0),
                 (&p.lfos[0].rate, s.lfos[0].rate_hz),
@@ -696,6 +823,7 @@ mod tests {
         }
         check::<Shape>();
         check::<FilterMode>();
+        check::<DistortionMode>();
         check::<LfoShape>();
         check::<Source>();
         check::<Destination>();

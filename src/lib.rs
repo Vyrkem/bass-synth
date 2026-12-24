@@ -1,6 +1,7 @@
 //! Bass Synth — play a mono synth with a bass guitar (CLAP + VST3).
 //!
 //! bass ─┬─ pitch tracker ─── osc A (FM by B), B, sub, noise ─ drive ─ filter ─ VCA ─┬─ mix
+//!       │   (distortion sits between filter and VCA, chorus after the VCA)
 //!       ├─ envelope follower ─ modulation matrix (with 2 LFOs) ─┴───────┴───────┘   │
 //!       ├─ dry level ───────────────────────────────────────────────────────────────┘
 //!       ├─ untouched ─────────────────────────────────────────────────────────── "Dry" out
@@ -9,6 +10,7 @@
 //! Everything runs on the audio thread, without allocation or locking.
 
 pub mod dsp;
+pub mod effects;
 pub mod midi;
 pub mod modulation;
 mod params;

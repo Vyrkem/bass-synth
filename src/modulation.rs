@@ -39,9 +39,12 @@ pub enum Destination {
     Lfo1Rate,
     Lfo2Rate,
     Volume,
+    DistortionMid,
+    DistortionHigh,
+    ChorusMix,
 }
 
-pub const DESTINATION_COUNT: usize = 16;
+pub const DESTINATION_COUNT: usize = 19;
 
 impl Destination {
     /// Applies a modulation of -1..=1 to a parameter value. Shared by the
@@ -60,7 +63,10 @@ impl Destination {
             | Destination::Sub
             | Destination::Noise
             | Destination::Drive
-            | Destination::Resonance => (base + modulation).clamp(0.0, 1.0),
+            | Destination::Resonance
+            | Destination::DistortionMid
+            | Destination::DistortionHigh
+            | Destination::ChorusMix => (base + modulation).clamp(0.0, 1.0),
         }
     }
 }

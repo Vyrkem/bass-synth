@@ -5,6 +5,9 @@
 use crate::dsp::{
     EnvelopeFollower, FilterMode, PitchTracker, Shape, Svf, SvfCoeffs, UnisonOscillator,
 };
+use crate::effects::{
+    Chorus, ChorusSettings, Distortion, DistortionMode, DistortionSettings,
+};
 use crate::modulation::{
     DESTINATION_COUNT, Destination, Lfo, LfoShape, Noise, SLOT_COUNT, SOURCE_COUNT, Slot, Source,
 };
@@ -70,6 +73,9 @@ pub struct Settings {
     pub resonance: f32,
     pub env_amount: f32,
 
+    pub distortion: DistortionSettings,
+    pub chorus: ChorusSettings,
+
     /// Extra attack and release of the envelope used as a modulation source.
     pub env_attack_s: f32,
     pub env_release_s: f32,
@@ -116,6 +122,15 @@ impl Settings {
         cutoff_hz: 250.0,
         resonance: 0.4,
         env_amount: 0.6,
+        distortion: DistortionSettings {
+            on: false,
+            mode: DistortionMode::Soft,
+            mid: 0.4,
+            high: 0.2,
+            low_split_hz: 150.0,
+            high_split_hz: 2000.0,
+        },
+        chorus: ChorusSettings { on: false, rate_hz: 0.6, depth: 0.5, mix: 0.5 },
         env_attack_s: 0.0,
         env_release_s: 0.0,
         lfos: [
@@ -168,6 +183,9 @@ struct Controls {
     noise: f32,
     drive: f32,
     filter: SvfCoeffs,
+    distortion_mid: f32,
+    distortion_high: f32,
+    chorus_mix: f32,
     volume: f32,
 }
 
@@ -180,6 +198,8 @@ pub struct BassSynth {
     osc_sub: UnisonOscillator,
     noise: Noise,
     filters: [Svf; 2],
+    distortion: Distortion,
+    chorus: Chorus,
     lfos: [Lfo; 2],
 
     gate_open: bool,
@@ -212,6 +232,8 @@ impl BassSynth {
             osc_sub: UnisonOscillator::new(),
             noise: Noise::new(0x1234_5678),
             filters: Default::default(),
+            distortion: Distortion::new(sample_rate),
+            chorus: Chorus::new(sample_rate),
             lfos: [Lfo::new(0x9E37_79B9), Lfo::new(0x7F4A_7C15)],
             gate_open: false,
             gate_gain: 0.0,
@@ -232,6 +254,9 @@ impl BassSynth {
                 noise: 0.0,
                 drive: 0.0,
                 filter: SvfCoeffs::new(1000.0, 0.707, sample_rate),
+                distortion_mid: 0.0,
+                distortion_high: 0.0,
+                chorus_mix: 0.0,
                 volume: 0.0,
             },
             control_count: 0,
@@ -242,6 +267,8 @@ impl BassSynth {
         self.tracker.reset();
         self.follower.reset();
         self.filters = Default::default();
+        self.distortion.reset();
+        self.chorus.reset();
         self.gate_open = false;
         self.gate_gain = 0.0;
         self.target_pitch = None;
@@ -319,10 +346,13 @@ impl BassSynth {
             (0.0, GATE_RELEASE_S)
         };
         self.gate_gain += (gate_target - self.gate_gain) / (gate_time * self.sample_rate);
-        if self.gate_gain < GATE_SILENT || self.target_pitch.is_none() {
-            return [0.0; 2];
-        }
-        self.voice(s)
+        let silent = self.gate_gain < GATE_SILENT || self.target_pitch.is_none();
+        let (voice, direct_sub) = if silent { ([0.0; 2], 0.0) } else { self.voice(s) };
+
+        // Runs in silence too, to let its tail ring.
+        let wet = self.chorus.process(voice, &s.chorus, self.controls.chorus_mix);
+        // tanh tames the resonance peaks and adds a little warmth.
+        wet.map(|y| (y + direct_sub).tanh())
     }
 
     fn update_controls(&mut self, s: &Settings) {
@@ -386,6 +416,9 @@ impl BassSynth {
         self.cutoff_hz =
             filter_cutoff(m(Destination::Cutoff, s.cutoff_hz), self.mod_env, s.env_amount)
                 .clamp(20.0, 20_000.0);
+        if s.distortion.on {
+            self.distortion.configure(&s.distortion);
+        }
         let q = 0.707 * (4.0 * m(Destination::Resonance, s.resonance)).exp2();
         self.controls = Controls {
             level_a: m(Destination::LevelA, a.level),
@@ -395,6 +428,9 @@ impl BassSynth {
             noise: m(Destination::Noise, s.noise),
             drive: m(Destination::Drive, s.drive),
             filter: SvfCoeffs::new(self.cutoff_hz, q, self.sample_rate),
+            distortion_mid: m(Destination::DistortionMid, s.distortion.mid),
+            distortion_high: m(Destination::DistortionHigh, s.distortion.high),
+            chorus_mix: m(Destination::ChorusMix, s.chorus.mix),
             volume: m(Destination::Volume, self.env.powf(s.dynamics)),
         };
     }
@@ -409,7 +445,8 @@ impl BassSynth {
         destination.apply(base, sum)
     }
 
-    fn voice(&mut self, s: &Settings) -> [f32; 2] {
+    /// Returns the stereo voice, and the sub that bypasses everything.
+    fn voice(&mut self, s: &Settings) -> ([f32; 2], f32) {
         let c = &self.controls;
 
         let b = if c.level_b > 0.0 || c.fm > 0.0 {
@@ -424,13 +461,22 @@ impl BassSynth {
         let noise = 0.3 * c.noise * self.noise.next();
         let (filtered_sub, direct_sub) = if s.sub_direct { (0.0, sub) } else { (sub, 0.0) };
 
-        std::array::from_fn(|ch| {
+        let mut out = std::array::from_fn(|ch| {
             let mix = 0.5 * (c.level_a * a[ch] + c.level_b * b[ch]) + noise + filtered_sub;
             let driven = drive(mix, c.drive);
-            let filtered = self.filters[ch].process(driven, &c.filter, s.filter_mode);
-            // tanh tames the resonance peaks and adds a little warmth.
-            ((filtered + direct_sub) * c.volume * self.gate_gain).tanh()
-        })
+            self.filters[ch].process(driven, &c.filter, s.filter_mode)
+        });
+        // Before the VCA: the grain stays the same as the note fades.
+        if s.distortion.on {
+            out = self.distortion.process(
+                out,
+                s.distortion.mode,
+                c.distortion_mid,
+                c.distortion_high,
+            );
+        }
+        let gain = c.volume * self.gate_gain;
+        (out.map(|y| y * gain), direct_sub * gain)
     }
 }
 
@@ -541,6 +587,8 @@ mod tests {
                     settings.fm = 0.5;
                     settings.drive = 1.0;
                     settings.resonance = 1.0;
+                    settings.distortion.on = true;
+                    settings.chorus.on = true;
                     settings.mods[0] = Slot::new(source, destination, amount);
                     let mut synth = BassSynth::new(SR);
                     for x in pluck(55.0, 0.2, SR) {
@@ -565,6 +613,8 @@ mod tests {
             settings.osc_b.level = 0.5;
             settings.osc_b.unison = 3;
             settings.fm = 0.3;
+            settings.distortion.on = true;
+            settings.chorus.on = true;
             // Makes both LFO rates audible.
             settings.mods[1] = Slot::new(Source::Lfo1, Destination::Cutoff, 0.3);
             settings.mods[2] = Slot::new(Source::Lfo2, Destination::Cutoff, 0.3);
@@ -664,5 +714,62 @@ mod tests {
             .filter_map(|e| if let Event::Bend(b) = e { Some(*b) } else { None })
             .fold(0.0, f32::max);
         assert!((highest - 1.5).abs() < 0.1, "bent to {highest}");
+    }
+
+    /// Rounded notes heard one after the other; `None` is silence.
+    fn heard(signal: &[f32]) -> Vec<Option<i32>> {
+        let mut synth = BassSynth::new(SR);
+        let mut heard = vec![None];
+        for &x in signal {
+            synth.process(x, &Settings::DEFAULT);
+            let note = synth.playing_note().map(|n| n.round() as i32);
+            if heard.last() != Some(&note) {
+                heard.push(note);
+            }
+        }
+        heard
+    }
+
+    fn hum(i: usize) -> f32 {
+        0.004 * Shape::Sine.value((i as f32 * 60.0 / SR).fract(), 0.0)
+    }
+
+    #[test]
+    fn hum_does_not_shake_the_end_of_a_note() {
+        let signal: Vec<f32> =
+            pluck(41.2, 2.2, SR).iter().enumerate().map(|(i, x)| x + hum(i)).collect();
+        // It may end early, but on the right pitch.
+        let notes: Vec<i32> = heard(&signal).into_iter().flatten().collect();
+        assert_eq!(notes, [28]);
+    }
+
+    #[test]
+    fn hum_is_not_a_note_after_a_muted_string() {
+        let signal: Vec<f32> = pluck(41.2, 1.5, SR)
+            .iter()
+            .enumerate()
+            .map(|(i, x)| {
+                let muted = (i as f32 / SR - 0.6).max(0.0);
+                x * (-muted / 0.03).exp() + hum(i)
+            })
+            .collect();
+        assert_eq!(heard(&signal), [None, Some(28), None]);
+    }
+
+    #[test]
+    fn hears_a_new_note_over_a_ringing_string() {
+        let mut signal = pluck(55.0, 1.0, SR);
+        for (x, new) in signal[14_400..].iter_mut().zip(pluck(73.42, 0.7, SR)) {
+            *x += new;
+        }
+        assert_eq!(heard(&signal), [None, Some(33), Some(38)]);
+    }
+
+    #[test]
+    fn high_harmonics_are_not_an_octave_low() {
+        let signal: Vec<f32> = (0..24_000)
+            .map(|i| 0.2 * Shape::Sine.value((i as f32 * 587.33 / SR).fract(), 0.0))
+            .collect();
+        assert_eq!(heard(&signal), [None, Some(74)]);
     }
 }

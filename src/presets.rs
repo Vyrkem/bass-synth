@@ -4,6 +4,7 @@
 //! and the player, and the dry level on the routing, so they are left alone.
 
 use crate::dsp::{FilterMode, Shape};
+use crate::effects::{ChorusSettings, DistortionMode, DistortionSettings};
 use crate::modulation::{Destination as To, LfoShape, SLOT_COUNT, Slot, Source as From};
 use crate::synth::{LfoSettings, OscSettings, Settings};
 
@@ -31,7 +32,35 @@ const fn lfo(shape: LfoShape, rate_hz: f32, retrigger: bool) -> LfoSettings {
     LfoSettings { shape, rate_hz, retrigger }
 }
 
-pub const PRESETS: [Preset; 10] = [
+/// Two detuned saws beating against each other, over a clean mono sub.
+const REESE: Settings = Settings {
+    osc_a: OscSettings { detune_cents: 24.0, width: 0.4, ..INIT.osc_a },
+    osc_b: OscSettings {
+        fine_cents: -9.0,
+        unison: 2,
+        detune_cents: 34.0,
+        width: 0.7,
+        level: 0.7,
+        ..INIT.osc_b
+    },
+    glide_s: 0.03,
+    sub: 0.6,
+    sub_octave: 0,
+    sub_direct: true,
+    drive: 0.25,
+    cutoff_hz: 420.0,
+    resonance: 0.15,
+    env_amount: 0.25,
+    lfos: [lfo(LfoShape::Sine, 0.25, false), lfo(LfoShape::Triangle, 0.11, false)],
+    mods: mods([
+        Slot::new(From::Lfo1, To::Cutoff, 0.12),
+        Slot::new(From::Lfo2, To::DetuneA, 0.15),
+    ]),
+    dynamics: 0.4,
+    ..INIT
+};
+
+pub const PRESETS: [Preset; 15] = [
     Preset { name: "Init", settings: INIT, synth_level: 0.7 },
     Preset {
         name: "Sub",
@@ -95,35 +124,9 @@ pub const PRESETS: [Preset; 10] = [
         },
         synth_level: 0.716,
     },
-    // Two detuned saws beating against each other, over a clean mono sub.
     Preset {
         name: "Reese",
-        settings: Settings {
-            osc_a: OscSettings { detune_cents: 24.0, width: 0.4, ..INIT.osc_a },
-            osc_b: OscSettings {
-                fine_cents: -9.0,
-                unison: 2,
-                detune_cents: 34.0,
-                width: 0.7,
-                level: 0.7,
-                ..INIT.osc_b
-            },
-            glide_s: 0.03,
-            sub: 0.6,
-            sub_octave: 0,
-            sub_direct: true,
-            drive: 0.25,
-            cutoff_hz: 420.0,
-            resonance: 0.15,
-            env_amount: 0.25,
-            lfos: [lfo(LfoShape::Sine, 0.25, false), lfo(LfoShape::Triangle, 0.11, false)],
-            mods: mods([
-                Slot::new(From::Lfo1, To::Cutoff, 0.12),
-                Slot::new(From::Lfo2, To::DetuneA, 0.15),
-            ]),
-            dynamics: 0.4,
-            ..INIT
-        },
+        settings: REESE,
         synth_level: 0.437,
     },
     // Heavier: more copies, more drive, and a moving notch.
@@ -232,5 +235,126 @@ pub const PRESETS: [Preset; 10] = [
             ..INIT
         },
         synth_level: 0.596,
+    },
+    // Growls more when you dig in, over an untouched low end.
+    Preset {
+        name: "Dirty Reese",
+        settings: Settings {
+            cutoff_hz: 700.0,
+            distortion: DistortionSettings {
+                on: true,
+                mid: 0.35,
+                high: 0.3,
+                ..INIT.distortion
+            },
+            mods: mods([
+                Slot::new(From::Lfo1, To::Cutoff, 0.15),
+                Slot::new(From::Lfo2, To::DetuneA, 0.15),
+                Slot::new(From::Envelope, To::DistortionMid, 0.4),
+            ]),
+            ..REESE
+        },
+        synth_level: 0.355,
+    },
+    Preset {
+        name: "Wide Reese",
+        settings: Settings {
+            chorus: ChorusSettings { on: true, rate_hz: 0.35, depth: 0.7, mix: 0.7 },
+            ..REESE
+        },
+        synth_level: 0.49,
+    },
+    // Folded mids swept by the LFO sound close to vowels.
+    Preset {
+        name: "Fold Talker",
+        settings: Settings {
+            cutoff_hz: 600.0,
+            resonance: 0.4,
+            distortion: DistortionSettings {
+                on: true,
+                mode: DistortionMode::Fold,
+                mid: 0.35,
+                high: 0.15,
+                ..INIT.distortion
+            },
+            chorus: ChorusSettings { on: true, mix: 0.3, ..INIT.chorus },
+            lfos: [lfo(LfoShape::Triangle, 1.5, true), REESE.lfos[1]],
+            mods: mods([
+                Slot::new(From::Lfo1, To::DistortionMid, 0.2),
+                Slot::new(From::Lfo1, To::Cutoff, 0.2),
+            ]),
+            ..REESE
+        },
+        synth_level: 0.412,
+    },
+    // Hollow and metallic: B on the third harmonic, FM only on the attack.
+    Preset {
+        name: "FM Stab",
+        settings: Settings {
+            osc_a: OscSettings {
+                shape: Shape::Sine,
+                unison: 2,
+                detune_cents: 10.0,
+                width: 0.5,
+                ..INIT.osc_a
+            },
+            osc_b: OscSettings {
+                shape: Shape::Sine,
+                octave: 1,
+                semitones: 7,
+                ..INIT.osc_b
+            },
+            glide_s: 0.0,
+            snap: true,
+            fm: 0.1,
+            sub: 0.45,
+            sub_octave: 0,
+            sub_direct: true,
+            drive: 0.15,
+            cutoff_hz: 900.0,
+            resonance: 0.15,
+            env_amount: 0.6,
+            chorus: ChorusSettings { on: true, rate_hz: 0.5, depth: 0.4, mix: 0.35 },
+            mods: mods([Slot::new(From::Envelope, To::Fm, 0.9)]),
+            dynamics: 0.8,
+            ..INIT
+        },
+        synth_level: 0.813,
+    },
+    // Drawbars: sub, A and B are harmonics 1, 2 and 3.
+    Preset {
+        name: "Organ Bass",
+        settings: Settings {
+            osc_a: OscSettings {
+                shape: Shape::Sine,
+                octave: 1,
+                unison: 1,
+                level: 0.7,
+                ..INIT.osc_a
+            },
+            osc_b: OscSettings {
+                shape: Shape::Sine,
+                octave: 1,
+                semitones: 7,
+                level: 0.35,
+                ..INIT.osc_b
+            },
+            glide_s: 0.0,
+            snap: true,
+            fm: 0.2,
+            sub: 0.8,
+            sub_octave: -1,
+            sub_direct: true,
+            drive: 0.2,
+            cutoff_hz: 2500.0,
+            resonance: 0.0,
+            env_amount: 0.1,
+            chorus: ChorusSettings { on: true, rate_hz: 4.5, depth: 0.08, mix: 0.4 },
+            // The click of the key: more third harmonic on the attack.
+            mods: mods([Slot::new(From::Envelope, To::LevelB, 0.5)]),
+            dynamics: 0.15,
+            ..INIT
+        },
+        synth_level: 0.367,
     },
 ];
