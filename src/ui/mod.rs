@@ -56,6 +56,7 @@ enum Tab {
     Osc,
     Fx,
     Matrix,
+    Midi,
     Global,
 }
 
@@ -85,6 +86,8 @@ pub struct View<'a> {
     pub slots: [Slot; SLOT_COUNT],
     pub sources: [f32; SOURCE_COUNT],
     pub playing: bool,
+    /// Note being played.
+    pub note: Option<i32>,
     pub cutoff_hz: f32,
     pub compression_db: f32,
     pub lfo_phases: [f32; 2],
@@ -127,6 +130,7 @@ pub fn create_editor(
                 slots: std::array::from_fn(|i| params.mods[i].slot()),
                 sources: std::array::from_fn(|i| load(&status.sources[i])),
                 playing: note != i32::MIN,
+                note: (note != i32::MIN).then_some(note),
                 cutoff_hz: load(&status.cutoff_hz),
                 compression_db: load(&status.compression_db),
                 lfo_phases: std::array::from_fn(|i| load(&status.lfo_phases[i])),
@@ -174,6 +178,7 @@ fn draw(ui: &mut Ui, view: &View, memory: &mut EditorMemory, note: i32, level: f
         Tab::Osc => draw_osc_tab(ui, rows[1], view),
         Tab::Fx => draw_fx_tab(ui, rows[1], view),
         Tab::Matrix => draw_matrix_tab(ui, rows[1], view),
+        Tab::Midi => draw_midi_tab(ui, rows[1], view),
         Tab::Global => draw_global_tab(ui, rows[1], view),
     }
     // On every tab, so that sources can be dragged onto any knob.
@@ -222,20 +227,7 @@ fn draw_matrix_tab(ui: &mut Ui, rect: Rect, view: &View) {
 
 fn draw_global_tab(ui: &mut Ui, rect: Rect, view: &View) {
     let p = view.params;
-    let row = split_columns(rect, &[478.0, 478.0]);
-    let option = |ui: &mut Ui, param: &BoolParam, label: &str, help: &str| {
-        toggle(ui, view, param, label);
-        ui.label(egui::RichText::new(help).size(12.0).color(DIM));
-        ui.add_space(12.0);
-    };
-    let knob_option = |ui: &mut Ui, knob: &dyn Fn(&mut Ui), help: &str| {
-        ui.horizontal(|ui| {
-            knob(ui);
-            ui.label(egui::RichText::new(help).size(12.0).color(DIM));
-        });
-        ui.add_space(8.0);
-    };
-    panel(ui, row[0], "TRACKING", NEUTRAL, |ui| {
+    panel(ui, rect, "TRACKING", NEUTRAL, |ui| {
         ui.add_space(6.0);
         choice_row(ui, view, &p.tracking, 240.0, NEUTRAL);
         let help = match p.tracking.value() {
@@ -245,32 +237,82 @@ fn draw_global_tab(ui: &mut Ui, rect: Rect, view: &View) {
         };
         ui.label(egui::RichText::new(help).size(12.0).color(DIM));
         ui.add_space(12.0);
-        option(ui, &p.snap, "Snap", "Plays exact semitones. Bends, slides and vibrato are lost.");
+        option(ui, view, &p.snap, "Snap", "Plays exact semitones. Bends, slides and vibrato are lost.");
         knob_option(
             ui,
-            &|ui| {
-                knob(ui, view, &p.repeat, "Repeat", NEUTRAL, Destination::None);
-            },
+            view,
+            &p.repeat,
+            "Repeat",
             "How easily playing the same note again restarts it.\nLower it if notes trigger twice, raise it if some are missed.",
         );
     });
-    panel(ui, row[1], "MIDI", NEUTRAL, |ui| {
+}
+
+fn draw_midi_tab(ui: &mut Ui, rect: Rect, view: &View) {
+    let m = &view.params.midi;
+    let row = split_columns(rect, &[398.0, 558.0]);
+    panel(ui, row[0], "OUTPUT", NEUTRAL, |ui| {
         ui.add_space(6.0);
-        option(ui, &p.midi_out, "MIDI out", "Sends the notes you play to other instruments.");
-        knob_option(
-            ui,
-            &|ui| {
-                knob(ui, view, &p.midi_octave, "Octave", NEUTRAL, Destination::None);
-            },
-            "Shifts the notes sent, not the sound of this synth.",
-        );
-        option(
-            ui,
-            &p.midi_bend,
-            "Bends",
-            "Sends slides as pitch bend. Set the other synth to +/-2 semitones.",
-        );
+        option(ui, view, &m.on, "MIDI out", "Sends the notes you play to other instruments.");
+        option(ui, view, &m.bend, "Bends", "Sends slides as pitch bend.");
+        knob_option(ui, view, &m.bend_range, "Range", "Bend range, in semitones.\nSet the same on the other instrument.");
+        knob_option(ui, view, &m.velocity, "Velocity", "How much the velocity follows your playing.\nAt zero, every note is equally loud.");
     });
+    panel(ui, row[1], "NECK", NEUTRAL, |ui| {
+        ui.add_space(6.0);
+        let help = "Sends the low and high notes to two channels. The pitch decides, not the string.";
+        option(ui, view, &m.split, "Split", help);
+        displays::neck(ui, vec2(row[1].width() - 14.0, 62.0), view, OSC_A, OSC_B);
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            let split = m.split.value();
+            zone(ui, view, if split { "LOW" } else { "ALL NOTES" }, OSC_A, &m.channel, &m.octave);
+            if split {
+                ui.add_space(24.0);
+                ui.vertical(|ui| {
+                    ui.add_space(20.0);
+                    knob(ui, view, &m.split_note, "Split at", NEUTRAL, Destination::None)
+                        .on_hover_text("First note of the high part");
+                });
+                ui.add_space(24.0);
+                zone(ui, view, "HIGH", OSC_B, &m.high_channel, &m.high_octave);
+            }
+        });
+    });
+}
+
+/// Where a part of the neck is sent.
+fn zone(ui: &mut Ui, view: &View, title: &str, color: Color32, channel: &IntParam, octave: &IntParam) {
+    ui.vertical(|ui| {
+        ui.label(egui::RichText::new(title).size(12.0).color(color));
+        ui.horizontal(|ui| {
+            let label = format!("Channel {}", channel.value());
+            knob(ui, view, channel, &label, color, Destination::None);
+            // With its sign, except for zero.
+            let label = match octave.value() {
+                0 => "Octave 0".to_string(),
+                shift => format!("Octave {shift:+}"),
+            };
+            knob(ui, view, octave, &label, color, Destination::None)
+                .on_hover_text("Shifts the notes sent, not the sound of this synth");
+        });
+    });
+}
+
+/// Switch with its explanation below.
+fn option(ui: &mut Ui, view: &View, param: &BoolParam, label: &str, help: &str) {
+    toggle(ui, view, param, label);
+    ui.label(egui::RichText::new(help).size(12.0).color(DIM));
+    ui.add_space(12.0);
+}
+
+/// Knob with its explanation beside.
+fn knob_option<P: Param>(ui: &mut Ui, view: &View, param: &P, label: &str, help: &str) {
+    ui.horizontal(|ui| {
+        knob(ui, view, param, label, NEUTRAL, Destination::None);
+        ui.label(egui::RichText::new(help).size(12.0).color(DIM));
+    });
+    ui.add_space(8.0);
 }
 
 fn draw_sources(ui: &mut Ui, rect: Rect, view: &View, memory: &mut EditorMemory) {
@@ -360,6 +402,12 @@ fn source_panel(
     chip
 }
 
+fn note_name(note: i32) -> String {
+    const NAMES: [&str; 12] =
+        ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+    format!("{}{}", NAMES[note.rem_euclid(12) as usize], note.div_euclid(12) - 1)
+}
+
 fn draw_top_bar(
     ui: &mut Ui,
     rect: Rect,
@@ -368,9 +416,6 @@ fn draw_top_bar(
     note: i32,
     level: f32,
 ) {
-    const NOTE_NAMES: [&str; 12] =
-        ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
-
     let painter = ui.painter();
     painter.rect_filled(rect, 5.0, PANEL);
     painter.text(
@@ -402,7 +447,7 @@ fn draw_top_bar(
     let name = if note == i32::MIN {
         "--".to_string()
     } else {
-        format!("{}{}", NOTE_NAMES[note.rem_euclid(12) as usize], note.div_euclid(12) - 1)
+        note_name(note)
     };
     painter.text(
         rect.right_center() - vec2(14.0, 0.0),
@@ -412,7 +457,7 @@ fn draw_top_bar(
         TEXT,
     );
 
-    let tabs = Rect::from_min_size(rect.left_top() + vec2(136.0, 0.0), vec2(272.0, rect.height()));
+    let tabs = Rect::from_min_size(rect.left_top() + vec2(126.0, 0.0), vec2(296.0, rect.height()));
     draw_tabs(ui, tabs, view, &mut memory.tab);
 
     let browser = Rect::from_min_size(rect.left_top() + vec2(428.0, 7.0), vec2(262.0, 26.0));
@@ -584,9 +629,10 @@ fn draw_tabs(ui: &mut Ui, rect: Rect, view: &View, current: &mut Tab) {
         (Tab::Osc, "OSC", 0),
         (Tab::Fx, "FX", effects),
         (Tab::Matrix, "MATRIX", routed),
+        (Tab::Midi, "MIDI", 0),
         (Tab::Global, "GLOBAL", 0),
     ];
-    for (rect, (tab, name, active)) in split_columns(rect, &[52.0, 52.0, 78.0, 66.0]).into_iter().zip(tabs) {
+    for (rect, (tab, name, active)) in split_columns(rect, &[44.0, 44.0, 74.0, 44.0, 58.0]).into_iter().zip(tabs) {
         let response = ui.interact(rect, ui.id().with(("tab", name)), Sense::click());
         // Hovering with a source in hand opens the tab, to drop it there.
         if response.clicked() || (dragging && response.contains_pointer()) {

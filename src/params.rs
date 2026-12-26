@@ -12,6 +12,7 @@ use crate::effects::{
     ChorusSettings, CompressorSettings, DistortionMode, DistortionSettings, EqSettings,
     ReverbSettings,
 };
+use crate::midi::{MidiSettings, Zone};
 use crate::modulation::{AdsrSettings, Destination, LfoShape, SLOT_COUNT, SOURCE_COUNT, Slot, Source};
 use crate::presets::Preset;
 use crate::synth::{BassSynth, LfoSettings, OscSettings, Settings};
@@ -728,6 +729,83 @@ impl ReverbParams {
     }
 }
 
+#[derive(Params)]
+pub struct MidiParams {
+    #[id = "midi"]
+    pub on: BoolParam,
+    /// Of the whole neck, or of its low part when it is split.
+    #[id = "midch"]
+    pub channel: IntParam,
+    #[id = "midoct"]
+    pub octave: IntParam,
+    #[id = "midspl"]
+    pub split: BoolParam,
+    #[id = "midnot"]
+    pub split_note: IntParam,
+    #[id = "midch2"]
+    pub high_channel: IntParam,
+    #[id = "midoc2"]
+    pub high_octave: IntParam,
+    #[id = "midbnd"]
+    pub bend: BoolParam,
+    #[id = "midrng"]
+    pub bend_range: IntParam,
+    #[id = "midvel"]
+    pub velocity: FloatParam,
+}
+
+/// Notes of a bass, from the low B of a 5-string to the last fret of a high C.
+pub const NECK: std::ops::RangeInclusive<i32> = 23..=72;
+
+impl Default for MidiParams {
+    fn default() -> Self {
+        let channel = |name: &str, default| {
+            IntParam::new(name, default, IntRange::Linear { min: 1, max: 16 })
+        };
+        let octave =
+            |name: &str| IntParam::new(name, 0, IntRange::Linear { min: -3, max: 4 });
+        Self {
+            on: BoolParam::new("MIDI out", false),
+            channel: channel("MIDI channel", 1),
+            octave: octave("MIDI octave"),
+            split: BoolParam::new("MIDI split", false),
+            split_note: IntParam::new(
+                "MIDI split note",
+                40,
+                IntRange::Linear { min: *NECK.start() + 1, max: *NECK.end() },
+            )
+            .with_value_to_string(formatters::v2s_i32_note_formatter())
+            .with_string_to_value(formatters::s2v_i32_note_formatter()),
+            high_channel: channel("MIDI high channel", 2),
+            high_octave: octave("MIDI high octave"),
+            bend: BoolParam::new("MIDI pitch bend", false),
+            bend_range: IntParam::new(
+                "MIDI bend range",
+                2,
+                IntRange::Linear { min: 1, max: 48 },
+            )
+            .with_unit(" st"),
+            velocity: percent("MIDI velocity", 1.0),
+        }
+    }
+}
+
+impl MidiParams {
+    pub fn settings(&self) -> MidiSettings {
+        let zone = |channel: &IntParam, octave: &IntParam| Zone {
+            channel: (channel.value() - 1) as u8,
+            octave: octave.value(),
+        };
+        let high = zone(&self.high_channel, &self.high_octave);
+        MidiSettings {
+            low: zone(&self.channel, &self.octave),
+            split: self.split.value().then(|| (self.split_note.value() as u8, high)),
+            bend_range: self.bend.value().then(|| self.bend_range.value() as f32),
+            velocity: self.velocity.value(),
+        }
+    }
+}
+
 // ─── All parameters ────────────────────────────────────────────────────────
 
 #[derive(Params)]
@@ -809,12 +887,8 @@ pub struct SynthParams {
     #[id = "dry"]
     pub dry_level: FloatParam,
 
-    #[id = "midi"]
-    pub midi_out: BoolParam,
-    #[id = "midoct"]
-    pub midi_octave: IntParam,
-    #[id = "midbnd"]
-    pub midi_bend: BoolParam,
+    #[nested(group = "MIDI")]
+    pub midi: MidiParams,
 }
 
 impl Default for SynthParams {
@@ -866,9 +940,7 @@ impl Default for SynthParams {
             // Some dry signal hides the time the tracker needs to lock.
             dry_level: percent("Dry level", 0.3),
 
-            midi_out: BoolParam::new("MIDI out", false),
-            midi_octave: IntParam::new("MIDI octave", 0, IntRange::Linear { min: -3, max: 4 }),
-            midi_bend: BoolParam::new("MIDI pitch bend", false),
+            midi: MidiParams::default(),
         }
     }
 }
@@ -882,8 +954,10 @@ fn set<P: Param>(setter: &ParamSetter, param: &P, value: P::Plain) {
 }
 
 /// Depend on the bass, the player or the routing: not part of a preset.
-const NOT_IN_PRESETS: [&str; 8] =
-    ["sens", "gate", "repeat", "track", "dry", "midi", "midoct", "midbnd"];
+const NOT_IN_PRESETS: [&str; 15] = [
+    "sens", "gate", "repeat", "track", "dry", "midi", "midch", "midoct", "midspl", "midnot",
+    "midch2", "midoc2", "midbnd", "midrng", "midvel",
+];
 
 impl SynthParams {
     fn sound_params(&self) -> impl Iterator<Item = (String, ParamPtr)> {

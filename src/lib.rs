@@ -24,7 +24,7 @@ use std::sync::Arc;
 use nih_plug::prelude::*;
 
 use crate::params::{SynthParams, SynthStatus};
-use crate::midi::{BEND_RANGE_SEMITONES, Event, MidiConverter};
+use crate::midi::{Event, MidiConverter};
 use crate::synth::{BassSynth, CONTROL_INTERVAL};
 
 struct BassSynthPlugin {
@@ -127,8 +127,8 @@ impl Plugin for BassSynthPlugin {
         }
 
         let tempo = context.transport().tempo.unwrap_or(120.0) as f32;
-        let bends = self.params.midi_bend.value();
-        let midi_shift = 12.0 * self.params.midi_octave.value() as f32;
+        let midi_on = self.params.midi.on.value();
+        let midi_settings = self.params.midi.settings();
         let mut settings = self.params.next_settings(0, tempo);
         for (i, mut frame) in buffer.iter_samples().enumerate() {
             if i % CONTROL_INTERVAL == 0 {
@@ -146,13 +146,9 @@ impl Plugin for BassSynthPlugin {
                 *sample = *sample * dry_level + wet * wet_level;
             }
 
-            let note = self
-                .synth
-                .playing_note()
-                .filter(|_| self.params.midi_out.value())
-                .map(|note| note + midi_shift);
+            let note = self.synth.playing_note().filter(|_| midi_on);
             let repeated = self.synth.repeated();
-            self.midi.process(note, repeated, self.synth.level(), bends, |event| {
+            self.midi.process(note, repeated, self.synth.level(), &midi_settings, |event| {
                 context.send_event(note_event(event, i as u32));
             });
         }
@@ -164,18 +160,16 @@ impl Plugin for BassSynthPlugin {
 
 fn note_event(event: Event, timing: u32) -> NoteEvent<()> {
     match event {
-        Event::On { note, velocity } => {
-            NoteEvent::NoteOn { timing, voice_id: None, channel: 0, note, velocity }
+        Event::On { channel, note, velocity } => {
+            NoteEvent::NoteOn { timing, voice_id: None, channel, note, velocity }
         }
-        Event::Off { note } => {
-            NoteEvent::NoteOff { timing, voice_id: None, channel: 0, note, velocity: 0.0 }
+        Event::Off { channel, note } => {
+            NoteEvent::NoteOff { timing, voice_id: None, channel, note, velocity: 0.0 }
         }
         // nih-plug expects 0..=1, with 0.5 for no bend.
-        Event::Bend(semitones) => NoteEvent::MidiPitchBend {
-            timing,
-            channel: 0,
-            value: (0.5 + 0.5 * semitones / BEND_RANGE_SEMITONES).clamp(0.0, 1.0),
-        },
+        Event::Bend { channel, amount } => {
+            NoteEvent::MidiPitchBend { timing, channel, value: 0.5 + 0.5 * amount }
+        }
     }
 }
 

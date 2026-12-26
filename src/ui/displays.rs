@@ -3,12 +3,12 @@
 use std::collections::VecDeque;
 
 use nih_plug::prelude::{FloatParam, Param};
-use nih_plug_egui::egui::{self, Color32, PointerButton, Pos2, Rect, Sense, Stroke, Ui, Vec2, pos2};
+use nih_plug_egui::egui::{self, Align2, Color32, FontId, PointerButton, Pos2, Rect, Sense, Stroke, Ui, Vec2, pos2};
 
-use super::{HISTORY, INSET, LINE, View, source_color};
+use super::{DIM, HISTORY, INSET, LINE, TEXT, View, note_name, source_color};
 use crate::dsp::FilterMode;
 use crate::modulation::{Destination, LfoShape, Source};
-use crate::params::{AdsrParams, ChorusParams, EqParams, OscParams, ReverbParams};
+use crate::params::{AdsrParams, ChorusParams, EqParams, NECK, OscParams, ReverbParams};
 
 fn screen(ui: &mut Ui, size: Vec2, sense: Sense) -> (Rect, egui::Response) {
     let (rect, response) = ui.allocate_exact_size(size, sense);
@@ -129,6 +129,39 @@ pub fn reverb(ui: &mut Ui, size: Vec2, reverb: &ReverbParams, color: Color32) {
     let level = |x: f32| 10.0_f32.powf(-1.5 * 4.0 * x / decay);
     for side in [1.0, -1.0] {
         plot(ui, rect, Stroke::new(1.8_f32, color), |x| side * level(x));
+    }
+}
+
+/// The notes of the neck, colored by the part they belong to. The bright one
+/// is being played.
+pub fn neck(ui: &mut Ui, size: Vec2, view: &View, low: Color32, high: Color32) {
+    let (rect, _) = screen(ui, size, Sense::hover());
+    let m = &view.params.midi;
+    let split = m.split.value().then(|| m.split_note.value());
+    let width = rect.width() / NECK.count() as f32;
+    for (i, note) in NECK.enumerate() {
+        let cell = Rect::from_min_size(
+            pos2(rect.left() + i as f32 * width, rect.top()),
+            Vec2::new(width, rect.height() - 14.0),
+        );
+        let color = if split.is_some_and(|from| note >= from) { high } else { low };
+        let opacity = match (view.note == Some(note), m.on.value()) {
+            (true, _) => 1.0,
+            (false, true) => 0.4,
+            (false, false) => 0.15,
+        };
+        ui.painter().rect_filled(cell.shrink(1.0), 2.0, color.gamma_multiply(opacity));
+        // Open strings of a 6-string, and the split.
+        let is_split = split == Some(note);
+        if is_split || [23, 28, 33, 38, 43, 48].contains(&note) && split.is_none_or(|s| (s - note).abs() > 1) {
+            ui.painter().text(
+                pos2(cell.center().x, rect.bottom() + 3.0),
+                Align2::CENTER_BOTTOM,
+                note_name(note),
+                FontId::proportional(10.0),
+                if is_split { TEXT } else { DIM },
+            );
+        }
     }
 }
 

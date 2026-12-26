@@ -3,7 +3,7 @@
 use nih_plug::prelude::Enum;
 
 use super::*;
-use crate::midi::{Event, MidiConverter};
+use crate::midi::{Event, MidiConverter, MidiSettings, Zone};
 use crate::modulation::DESTINATION_COUNT;
 
 const SR: f32 = 48_000.0;
@@ -179,6 +179,15 @@ fn goes_silent_after_the_note() {
     assert!(synth.playing_note().is_none());
 }
 
+fn midi_settings(bends: bool) -> MidiSettings {
+    MidiSettings {
+        low: Zone { channel: 0, octave: 0 },
+        split: None,
+        bend_range: bends.then_some(2.0),
+        velocity: 1.0,
+    }
+}
+
 /// Plays `notes` one after the other, then silence; returns the events.
 fn to_midi(signal: &[f32], bends: bool) -> Vec<Event> {
     let mut synth = BassSynth::new(SR);
@@ -186,7 +195,7 @@ fn to_midi(signal: &[f32], bends: bool) -> Vec<Event> {
     let mut events = Vec::new();
     for &x in signal.iter().chain(&[0.0; 48_000]) {
         synth.process(x, &Settings::DEFAULT);
-        midi.process(synth.playing_note(), synth.repeated(), synth.level(), bends, |e| events.push(e));
+        midi.process(synth.playing_note(), synth.repeated(), synth.level(), &midi_settings(bends), |e| events.push(e));
     }
     events
 }
@@ -212,12 +221,12 @@ fn midi_plays_each_note_once_including_repeats() {
         let mut held = None;
         for event in events {
             match event {
-                Event::On { note, velocity } => {
+                Event::On { note, velocity, .. } => {
                     assert!(held.replace(note).is_none(), "overlapping notes");
                     assert!((0.1..=1.0).contains(&velocity));
                 }
-                Event::Off { note } => assert_eq!(held.take(), Some(note)),
-                Event::Bend(_) => {}
+                Event::Off { note, .. } => assert_eq!(held.take(), Some(note)),
+                Event::Bend { .. } => {}
             }
         }
         assert!(held.is_none(), "stuck note");
@@ -239,7 +248,7 @@ fn midi_bend_follows_a_slide_without_new_note() {
     assert_eq!(started(&events), [33]);
     let highest = events
         .iter()
-        .filter_map(|e| if let Event::Bend(b) = e { Some(*b) } else { None })
+        .filter_map(|e| if let Event::Bend { amount, .. } = e { Some(2.0 * amount) } else { None })
         .fold(0.0, f32::max);
     assert!((highest - 1.5).abs() < 0.1, "bent to {highest}");
 }
@@ -391,12 +400,12 @@ fn midi_reset_releases_the_held_note() {
     let mut midi = MidiConverter::new(SR);
     let mut events = Vec::new();
     for _ in 0..4_800 {
-        midi.process(Some(33.0), false, 0.5, false, |e| events.push(e));
+        midi.process(Some(33.0), false, 0.5, &midi_settings(false), |e| events.push(e));
     }
     midi.reset(44_100.0);
-    midi.process(None, false, 0.0, false, |e| events.push(e));
+    midi.process(None, false, 0.0, &midi_settings(false), |e| events.push(e));
     assert_eq!(started(&events), [33]);
-    assert_eq!(events.last(), Some(&Event::Off { note: 33 }));
+    assert_eq!(events.last(), Some(&Event::Off { channel: 0, note: 33 }));
 }
 
 #[test]
@@ -405,12 +414,12 @@ fn midi_notes_start_with_their_own_bend() {
     let mut events = Vec::new();
     for pitch in [33.4, 40.0] {
         for _ in 0..4_800 {
-            midi.process(Some(pitch), false, 0.5, true, |e| events.push(e));
+            midi.process(Some(pitch), false, 0.5, &midi_settings(true), |e| events.push(e));
         }
     }
     let second = events.iter().rposition(|e| matches!(e, Event::On { note: 40, .. })).unwrap();
-    assert_eq!(events[second - 1], Event::Bend(0.0));
-    assert_eq!(events[second - 2], Event::Off { note: 33 });
+    assert_eq!(events[second - 1], Event::Bend { channel: 0, amount: 0.0 });
+    assert_eq!(events[second - 2], Event::Off { channel: 0, note: 33 });
 }
 
 /// A note left to die for several seconds, over hum, hiss, an uneven
@@ -517,7 +526,7 @@ fn every_tracking_mode_plays_separate_notes_once() {
             for x in note {
                 synth.process(x, &settings);
                 let (note, repeated) = (synth.playing_note(), synth.repeated());
-                midi.process(note, repeated, synth.level(), false, |e| events.push(e));
+                midi.process(note, repeated, synth.level(), &midi_settings(false), |e| events.push(e));
             }
         }
         assert_eq!(started(&events), [28, 33, 23, 43, 43, 38], "{tracking:?}");

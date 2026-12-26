@@ -59,10 +59,16 @@ The second output, **Dry**, carries the untouched bass.
 
 ## MIDI
 
-In the GLOBAL tab, turn on **MIDI out** and route the notes of the plugin to
+In the MIDI tab, turn on **MIDI out** and route the notes of the plugin to
 another instrument. In Bitwig, add a Note Receiver before that instrument and
-choose the bass track as its source. **Bends** sends slides as pitch bend: set
-the other instrument to a range of 2 semitones.
+choose the bass track as its source.
+
+- **Split** sends the low and high notes to two channels, each with its octave,
+  to play two instruments. The note decides, not the string: the same note
+  played on two strings goes to the same channel.
+- **Bends** sends slides as pitch bend. Set the other instrument to the same
+  **Range**.
+- **Velocity** at zero makes every note equally loud.
 
 ## Code
 
