@@ -8,7 +8,7 @@ use nih_plug_egui::egui::{self, Align2, Color32, FontId, PointerButton, Pos2, Re
 use super::{DIM, HISTORY, INSET, LINE, TEXT, View, note_name, source_color};
 use crate::dsp::FilterMode;
 use crate::modulation::{Destination, LfoShape, Source};
-use crate::params::{AdsrParams, ChorusParams, EqParams, NECK, OscParams, ReverbParams};
+use crate::params::{AdsrParams, ChorusParams, EqParams, OscParams, ReverbParams};
 
 fn screen(ui: &mut Ui, size: Vec2, sense: Sense) -> (Rect, egui::Response) {
     let (rect, response) = ui.allocate_exact_size(size, sense);
@@ -138,8 +138,11 @@ pub fn neck(ui: &mut Ui, size: Vec2, view: &View, low: Color32, high: Color32) {
     let (rect, _) = screen(ui, size, Sense::hover());
     let m = &view.params.midi;
     let split = m.split.value().then(|| m.split_note.value());
-    let width = rect.width() / NECK.count() as f32;
-    for (i, note) in NECK.enumerate() {
+    let open = view.params.strings.value().open_notes();
+    const FRETS: i32 = 24;
+    let notes = open[0]..=open[open.len() - 1] + FRETS;
+    let width = rect.width() / notes.clone().count() as f32;
+    for (i, note) in notes.enumerate() {
         let cell = Rect::from_min_size(
             pos2(rect.left() + i as f32 * width, rect.top()),
             Vec2::new(width, rect.height() - 14.0),
@@ -151,9 +154,9 @@ pub fn neck(ui: &mut Ui, size: Vec2, view: &View, low: Color32, high: Color32) {
             (false, false) => 0.15,
         };
         ui.painter().rect_filled(cell.shrink(1.0), 2.0, color.gamma_multiply(opacity));
-        // Open strings of a 6-string, and the split.
+        // Names of the open strings, and of the split.
         let is_split = split == Some(note);
-        if is_split || [23, 28, 33, 38, 43, 48].contains(&note) && split.is_none_or(|s| (s - note).abs() > 1) {
+        if is_split || open.contains(&note) && split.is_none_or(|s| (s - note).abs() > 1) {
             ui.painter().text(
                 pos2(cell.center().x, rect.bottom() + 3.0),
                 Align2::CENTER_BOTTOM,

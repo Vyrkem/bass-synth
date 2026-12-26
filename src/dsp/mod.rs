@@ -8,7 +8,7 @@ mod tracker;
 pub use envelope::EnvelopeFollower;
 pub use filter::{EqBand, FilterMode, Svf, SvfCoeffs};
 pub use oscillator::{MAX_UNISON, Shape, UnisonOscillator};
-pub use tracker::{PitchTracker, Tracking};
+pub use tracker::{PitchTracker, Strings, Tracking};
 
 /// One-pole smoothing coefficient for a given time constant.
 pub fn one_pole_coeff(time_s: f32, sample_rate: f32) -> f32 {

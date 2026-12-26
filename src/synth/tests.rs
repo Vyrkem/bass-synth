@@ -532,3 +532,25 @@ fn every_tracking_mode_plays_separate_notes_once() {
         assert_eq!(started(&events), [28, 33, 23, 43, 43, 38], "{tracking:?}");
     }
 }
+
+#[test]
+fn four_strings_reach_drop_d_but_nothing_lower() {
+    let settings = Settings { strings: Strings::Four, ..Settings::DEFAULT };
+    let lowest_heard = |freq: f32| {
+        let mut synth = BassSynth::new(SR);
+        pluck(freq, 0.5, SR)
+            .into_iter()
+            .filter_map(|x| {
+                synth.process(x, &settings);
+                synth.playing_note()
+            })
+            .reduce(f32::min)
+    };
+    for freq in [36.71, 41.2, 98.0] {
+        let note = lowest_heard(freq).expect("not heard");
+        assert!((note - midi(freq)).abs() < 0.5, "{freq} Hz heard as {note}");
+    }
+    // The low B only exists on basses with more strings.
+    let low_b = lowest_heard(30.87);
+    assert!(low_b.is_none_or(|note| note > 25.0), "{low_b:?}");
+}

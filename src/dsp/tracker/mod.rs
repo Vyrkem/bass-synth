@@ -11,7 +11,7 @@
 mod yin;
 
 use super::filter::{FilterMode, Svf, SvfCoeffs};
-use yin::{Estimate, MIX_DIP, MIXED_THRESHOLD, YIN_THRESHOLD, Yin};
+use yin::{Estimate, MIN_FREQ_HZ, MIX_DIP, MIXED_THRESHOLD, YIN_THRESHOLD, Yin};
 
 /// YIN runs at roughly this rate; the bass fundamental needs no more.
 const ANALYSIS_RATE_HZ: f32 = 6000.0;
@@ -85,6 +85,35 @@ pub enum Tracking {
     Fast,
     Normal,
     Tolerant,
+}
+
+/// Number of strings of the bass.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Strings {
+    Four,
+    Five,
+    Six,
+}
+
+impl Strings {
+    /// Open strings, in MIDI notes, lowest first.
+    pub fn open_notes(self) -> &'static [i32] {
+        const ALL: [i32; 6] = [23, 28, 33, 38, 43, 48];
+        match self {
+            Strings::Four => &ALL[1..5],
+            Strings::Five => &ALL[..5],
+            Strings::Six => &ALL,
+        }
+    }
+
+    /// Nothing below this is a note.
+    fn lowest_hz(self) -> f32 {
+        match self {
+            // Leaves room for a drop D (36.7 Hz).
+            Strings::Four => 34.0,
+            Strings::Five | Strings::Six => MIN_FREQ_HZ,
+        }
+    }
 }
 
 struct Tuning {
@@ -319,6 +348,10 @@ impl PitchTracker {
             self.since_rise = 0.0;
         }
         significant && steady && first && level > lowest * ATTACK_RATIO
+    }
+
+    pub fn set_strings(&mut self, strings: Strings) {
+        self.yin.set_lowest(strings.lowest_hz());
     }
 
     pub fn set_tracking(&mut self, tracking: Tracking) {

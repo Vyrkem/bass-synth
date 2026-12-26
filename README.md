@@ -38,7 +38,9 @@ cargo run --release --bin render -- in.wav out.wav "Reese"
 1. Play hard and turn **Sensitivity** until the input meter comes close to the
    right without staying there.
 2. Stop playing. If a note is still shown, raise **Gate**.
-3. Pick a preset.
+3. In the GLOBAL tab, choose how many strings your bass has. With 4, nothing
+   below a drop D is taken for a note.
+4. Pick a preset.
 
 The tracker follows one note at a time, like an octaver pedal: mute each string
 before the next one. In the GLOBAL tab, **Tolerant** forgives more, **Fast**

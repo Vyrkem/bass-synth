@@ -7,7 +7,7 @@ use atomic_float::AtomicF32;
 use nih_plug::prelude::*;
 use nih_plug_egui::EguiState;
 
-use crate::dsp::{FilterMode, MAX_UNISON, Shape, Tracking};
+use crate::dsp::{FilterMode, MAX_UNISON, Shape, Strings, Tracking};
 use crate::effects::{
     ChorusSettings, CompressorSettings, DistortionMode, DistortionSettings, EqSettings,
     ReverbSettings,
@@ -56,6 +56,12 @@ param_enum!(Tracking {
     Fast = "fast", "Fast";
     Normal = "normal", "Normal";
     Tolerant = "tolerant", "Tolerant";
+});
+
+param_enum!(Strings {
+    Four = "4", "4";
+    Five = "5", "5";
+    Six = "6", "6";
 });
 
 param_enum!(FilterMode {
@@ -754,9 +760,6 @@ pub struct MidiParams {
     pub velocity: FloatParam,
 }
 
-/// Notes of a bass, from the low B of a 5-string to the last fret of a high C.
-pub const NECK: std::ops::RangeInclusive<i32> = 23..=72;
-
 impl Default for MidiParams {
     fn default() -> Self {
         let channel = |name: &str, default| {
@@ -772,7 +775,8 @@ impl Default for MidiParams {
             split_note: IntParam::new(
                 "MIDI split note",
                 40,
-                IntRange::Linear { min: *NECK.start() + 1, max: *NECK.end() },
+                // From the low B of a 5-string to the last fret of a high C.
+                IntRange::Linear { min: 24, max: 72 },
             )
             .with_value_to_string(formatters::v2s_i32_note_formatter())
             .with_string_to_value(formatters::s2v_i32_note_formatter()),
@@ -826,6 +830,8 @@ pub struct SynthParams {
     pub repeat: FloatParam,
     #[id = "track"]
     pub tracking: EnumParam<Tracking>,
+    #[id = "string"]
+    pub strings: EnumParam<Strings>,
     #[id = "glide"]
     pub glide: FloatParam,
     #[id = "snap"]
@@ -902,6 +908,7 @@ impl Default for SynthParams {
             gate: decibels("Gate", d.gate, -60.0, -10.0),
             repeat: percent("Repeat sensitivity", d.repeat),
             tracking: EnumParam::new("Tracking", d.tracking),
+            strings: EnumParam::new("Strings", d.strings),
             glide: milliseconds("Glide", d.glide_s, 500.0),
             snap: BoolParam::new("Snap to semitone", d.snap),
 
@@ -954,8 +961,8 @@ fn set<P: Param>(setter: &ParamSetter, param: &P, value: P::Plain) {
 }
 
 /// Depend on the bass, the player or the routing: not part of a preset.
-const NOT_IN_PRESETS: [&str; 15] = [
-    "sens", "gate", "repeat", "track", "dry", "midi", "midch", "midoct", "midspl", "midnot",
+const NOT_IN_PRESETS: [&str; 16] = [
+    "sens", "gate", "repeat", "track", "string", "dry", "midi", "midch", "midoct", "midspl", "midnot",
     "midch2", "midoc2", "midbnd", "midrng", "midvel",
 ];
 
@@ -1018,6 +1025,7 @@ impl SynthParams {
             gate: _,
             repeat: _,
             tracking: _,
+            strings: _,
             glide_s,
             snap,
             osc_a,
@@ -1106,6 +1114,7 @@ impl SynthParams {
             gate: self.gate.smoothed.next_step(steps),
             repeat: self.repeat.value(),
             tracking: self.tracking.value(),
+            strings: self.strings.value(),
             glide_s: self.glide.value() / 1000.0,
             snap: self.snap.value(),
             osc_a: self.osc_a.next(steps),
@@ -1280,6 +1289,7 @@ mod tests {
         check::<Shape>();
         check::<FilterMode>();
         check::<Tracking>();
+        check::<Strings>();
         check::<DistortionMode>();
         check::<LfoShape>();
         check::<Source>();

@@ -3,7 +3,8 @@
 //! ported to other hardware.
 
 use crate::dsp::{
-    EnvelopeFollower, FilterMode, PitchTracker, Shape, Svf, SvfCoeffs, Tracking, UnisonOscillator,
+    EnvelopeFollower, FilterMode, PitchTracker, Shape, Strings, Svf, SvfCoeffs, Tracking,
+    UnisonOscillator,
 };
 use crate::effects::{
     Chorus, ChorusSettings, Compressor, CompressorSettings, Distortion, DistortionMode,
@@ -59,6 +60,7 @@ pub struct Settings {
     /// How easily the same note played again is detected; 0 = never.
     pub repeat: f32,
     pub tracking: Tracking,
+    pub strings: Strings,
     pub glide_s: f32,
     /// Snap to the nearest semitone (loses bends and vibrato).
     pub snap: bool,
@@ -102,6 +104,7 @@ impl Settings {
         gate: 0.03,
         repeat: 0.5,
         tracking: Tracking::Normal,
+        strings: Strings::Five,
         glide_s: 0.01,
         snap: false,
         osc_a: OscSettings {
@@ -448,6 +451,7 @@ impl BassSynth {
         let dt = CONTROL_INTERVAL as f32 / self.sample_rate;
         self.tracker.set_repeat_sensitivity(s.repeat);
         self.tracker.set_tracking(s.tracking);
+        self.tracker.set_strings(s.strings);
 
         self.update_note(s, dt);
         self.update_sources(s, dt);

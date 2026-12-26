@@ -4,8 +4,8 @@
 
 use super::same_note;
 
-/// Below the low B of a 5-string (30.9 Hz).
-const MIN_FREQ_HZ: f32 = 28.0;
+/// Lowest note that can be asked for: below the low B of a 5-string (30.9 Hz).
+pub const MIN_FREQ_HZ: f32 = 28.0;
 /// Covers the natural harmonics above the last fret.
 const MAX_FREQ_HZ: f32 = 800.0;
 /// A difference below this is a clear pitch.
@@ -30,11 +30,19 @@ pub struct Yin {
     rate: f32,
     /// Normalized difference for each delay, in samples.
     diff: Vec<f32>,
+    /// Longest delay compared, in samples.
+    longest: usize,
 }
 
 impl Yin {
     pub fn new(rate: f32) -> Self {
-        Self { rate, diff: vec![0.0; Self::longest_period(rate) + 1] }
+        let longest = Self::longest_period(rate);
+        Self { rate, diff: vec![0.0; longest + 1], longest }
+    }
+
+    /// Ignores the notes below this, down to `MIN_FREQ_HZ`.
+    pub fn set_lowest(&mut self, freq: f32) {
+        self.longest = ((self.rate / freq).ceil() as usize).min(self.diff.len() - 1);
     }
 
     /// In samples. `compare` needs this much signal before its window.
@@ -56,7 +64,7 @@ impl Yin {
         // Cumulative mean normalized difference.
         self.diff[0] = 1.0;
         let mut running = 0.0;
-        for tau in 1..self.diff.len() {
+        for tau in 1..=self.longest {
             let start = newest - tau;
             let delayed = &signal[start..start + window];
             let d: f32 = recent.iter().zip(delayed).map(|(a, b)| (a - b) * (a - b)).sum();
@@ -68,7 +76,7 @@ impl Yin {
     /// The pitch, if there is a clear one. `holding` tells that a note was
     /// already ringing, and may be mixed with a new one.
     pub fn clear_pitch(&self, holding: bool) -> Option<Estimate> {
-        let tau_max = self.diff.len() - 1;
+        let tau_max = self.longest;
         // First dip below the threshold, followed down to its minimum.
         let mut tau =
             (self.shortest_period()..tau_max).find(|&t| self.diff[t] < YIN_THRESHOLD)?;
@@ -94,7 +102,7 @@ impl Yin {
     /// The deepest dip that is not the held note, however unclear.
     pub fn mixed_pitch(&self, held: Option<f32>) -> Option<f32> {
         let d = &self.diff;
-        (self.shortest_period()..d.len() - 1)
+        (self.shortest_period()..self.longest)
             .filter(|&t| d[t] < MIXED_THRESHOLD && d[t] <= d[t - 1] && d[t] < d[t + 1])
             .map(|t| (self.refine(t), d[t]))
             .filter(|&(freq, _)| held.is_none_or(|held| !same_note(freq, held)))

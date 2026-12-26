@@ -227,7 +227,14 @@ fn draw_matrix_tab(ui: &mut Ui, rect: Rect, view: &View) {
 
 fn draw_global_tab(ui: &mut Ui, rect: Rect, view: &View) {
     let p = view.params;
-    panel(ui, rect, "TRACKING", NEUTRAL, |ui| {
+    let row = split_columns(rect, &[478.0, 478.0]);
+    panel(ui, row[1], "BASS", NEUTRAL, |ui| {
+        ui.add_space(6.0);
+        choice_row(ui, view, &p.strings, 240.0, NEUTRAL);
+        let help = "Strings of your bass. With 4, nothing below a drop D is taken for a note.";
+        ui.label(egui::RichText::new(help).size(12.0).color(DIM));
+    });
+    panel(ui, row[0], "TRACKING", NEUTRAL, |ui| {
         ui.add_space(6.0);
         choice_row(ui, view, &p.tracking, 240.0, NEUTRAL);
         let help = match p.tracking.value() {
