@@ -8,7 +8,7 @@ use nih_plug_egui::egui::{self, Color32, PointerButton, Pos2, Rect, Sense, Strok
 use super::{HISTORY, INSET, LINE, View, source_color};
 use crate::dsp::FilterMode;
 use crate::modulation::{Destination, LfoShape, Source};
-use crate::params::{AdsrParams, ChorusParams, OscParams};
+use crate::params::{AdsrParams, ChorusParams, EqParams, OscParams, ReverbParams};
 
 fn screen(ui: &mut Ui, size: Vec2, sense: Sense) -> (Rect, egui::Response) {
     let (rect, response) = ui.allocate_exact_size(size, sense);
@@ -83,6 +83,53 @@ pub fn distortion(ui: &mut Ui, size: Vec2, view: &View, color: Color32) {
     let mid = view.live(&d.mid, Destination::DistortionMid);
     curve(high, Stroke::new(1.2_f32, color.gamma_multiply(0.45)));
     curve(mid, Stroke::new(1.8_f32, color));
+}
+
+/// Output level against input level, both from -60 to 0 dB. The bar on the
+/// right is how much the sound is being turned down.
+pub fn compressor(ui: &mut Ui, size: Vec2, view: &View, color: Color32) {
+    const RANGE_DB: f32 = 60.0;
+    let (rect, _) = screen(ui, size, Sense::hover());
+    let settings = view.params.compressor.settings();
+    let color = if settings.on { color } else { color.gamma_multiply(0.4) };
+    let curve = Rect::from_min_max(rect.min, pos2(rect.right() - 12.0, rect.bottom()));
+    let line = |stroke: Stroke, gain_db: &dyn Fn(f32) -> f32| {
+        plot(ui, curve, stroke, |x| {
+            let level_db = (x - 1.0) * RANGE_DB;
+            1.0 + 2.0 * (level_db + gain_db(level_db)) / RANGE_DB
+        });
+    };
+    line(Stroke::new(1.0_f32, LINE), &|_| 0.0);
+    line(Stroke::new(1.8_f32, color), &|level_db| settings.gain_db(level_db));
+
+    let bar = Rect::from_min_max(pos2(rect.right() - 6.0, rect.top()), rect.max);
+    ui.painter().rect_filled(bar, 1.0, LINE);
+    // Full at -24 dB.
+    let depth = (-view.compression_db / 24.0).clamp(0.0, 1.0);
+    let reduced = Rect::from_min_size(bar.min, Vec2::new(bar.width(), depth * bar.height()));
+    ui.painter().rect_filled(reduced, 1.0, color);
+}
+
+/// Gain from 20 Hz to 20 kHz, within +/-18 dB.
+pub fn eq(ui: &mut Ui, size: Vec2, eq: &EqParams, color: Color32) {
+    let (rect, _) = screen(ui, size, Sense::hover());
+    let settings = eq.settings();
+    let color = if settings.on { color } else { color.gamma_multiply(0.4) };
+    ui.painter().hline(rect.x_range(), rect.center().y, Stroke::new(1.0_f32, LINE));
+    let gain_db = settings.response(48_000.0);
+    plot(ui, rect, Stroke::new(1.8_f32, color), |x| gain_db(20.0 * 1000.0_f32.powf(x)) / 18.0);
+}
+
+/// Fading of the reverb over four seconds.
+pub fn reverb(ui: &mut Ui, size: Vec2, reverb: &ReverbParams, color: Color32) {
+    let (rect, _) = screen(ui, size, Sense::hover());
+    let color = if reverb.on.value() { color } else { color.gamma_multiply(0.4) };
+    let decay = reverb.decay.value();
+    // The square root of the amplitude: shows more of the tail.
+    let level = |x: f32| 10.0_f32.powf(-1.5 * 4.0 * x / decay);
+    for side in [1.0, -1.0] {
+        plot(ui, rect, Stroke::new(1.8_f32, color), |x| side * level(x));
+    }
 }
 
 /// Swing of the delay on the left and right channels over two seconds.

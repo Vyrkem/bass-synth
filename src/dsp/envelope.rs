@@ -1,5 +1,7 @@
 //! Envelope follower: the level of the bass over time.
 
+use super::one_pole_coeff;
+
 const ENV_ATTACK_S: f32 = 0.001;
 const ENV_RELEASE_S: f32 = 0.08;
 /// Second stage that removes the ripple left at twice the note frequency.
@@ -36,9 +38,4 @@ impl EnvelopeFollower {
         self.out += self.smooth * (self.peak - self.out);
         self.out
     }
-}
-
-/// One-pole smoothing coefficient for a given time constant.
-fn one_pole_coeff(time_s: f32, sample_rate: f32) -> f32 {
-    1.0 - (-1.0 / (time_s * sample_rate)).exp()
 }

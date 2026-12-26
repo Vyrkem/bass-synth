@@ -48,7 +48,8 @@ slowest.
 ## Sound
 
 - **OSC**: two oscillators with unison, FM from B to A, sub, noise, filter.
-- **FX**: three-band distortion that leaves the lows clean, chorus.
+- **FX**: three-band distortion that leaves the lows clean, compressor,
+  three-band EQ, chorus, reverb, in this order.
 - **Modulation**: envelope follower, ADSR, two LFOs and the note. Drag a source
   onto a knob, or right-click the knob.
 - **Presets**: **Save** keeps yours as JSON files, on Linux in
@@ -75,7 +76,7 @@ It neither allocates nor locks on the audio thread.
 | How the pitch is measured (YIN) | `src/dsp/tracker/yin.rs` |
 | Waveforms, filter, envelope follower | `src/dsp/` |
 | The order of the sound chain | `voice` in `src/synth.rs` |
-| Distortion, chorus | `src/effects.rs` |
+| Effects, one file each | `src/effects/` |
 | LFOs, ADSR, modulation destinations | `src/modulation.rs` |
 | Notes sent as MIDI | `src/midi.rs` |
 | Factory presets | `src/presets.rs` |

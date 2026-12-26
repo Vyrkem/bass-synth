@@ -29,6 +29,9 @@ pub const OSC_A: Color32 = Color32::from_rgb(94, 176, 255);
 pub const OSC_B: Color32 = Color32::from_rgb(186, 142, 255);
 pub const FILTER: Color32 = Color32::from_rgb(120, 220, 160);
 pub const DISTORTION: Color32 = Color32::from_rgb(255, 122, 92);
+pub const COMPRESSOR: Color32 = Color32::from_rgb(240, 196, 92);
+pub const EQ: Color32 = Color32::from_rgb(132, 214, 120);
+pub const REVERB: Color32 = Color32::from_rgb(200, 150, 240);
 pub const CHORUS: Color32 = Color32::from_rgb(122, 162, 255);
 pub const NEUTRAL: Color32 = Color32::from_rgb(196, 202, 212);
 
@@ -83,6 +86,7 @@ pub struct View<'a> {
     pub sources: [f32; SOURCE_COUNT],
     pub playing: bool,
     pub cutoff_hz: f32,
+    pub compression_db: f32,
     pub lfo_phases: [f32; 2],
 }
 
@@ -124,6 +128,7 @@ pub fn create_editor(
                 sources: std::array::from_fn(|i| load(&status.sources[i])),
                 playing: note != i32::MIN,
                 cutoff_hz: load(&status.cutoff_hz),
+                compression_db: load(&status.compression_db),
                 lfo_phases: std::array::from_fn(|i| load(&status.lfo_phases[i])),
             };
             memory.envelope.push_back(view.sources[Source::Envelope as usize]);
@@ -196,9 +201,15 @@ fn draw_osc_tab(ui: &mut Ui, rect: Rect, view: &View) {
 }
 
 fn draw_fx_tab(ui: &mut Ui, rect: Rect, view: &View) {
-    let row = split_columns(rect, &[572.0, 384.0]);
+    // In the order of the signal.
+    let rows = split_rows(rect, &[130.0, 130.0]);
+    let row = split_columns(rows[0], &[446.0, 510.0]);
     draw_distortion(ui, row[0], view);
+    draw_compressor(ui, row[1], view);
+    let row = split_columns(rows[1], &[474.0, 206.0, 268.0]);
+    draw_eq(ui, row[0], view);
     draw_chorus(ui, row[1], view);
+    draw_reverb(ui, row[2], view);
 }
 
 fn draw_matrix_tab(ui: &mut Ui, rect: Rect, view: &View) {
@@ -558,7 +569,9 @@ fn draw_saving(ctx: &egui::Context, position: egui::Pos2, view: &View, memory: &
 
 fn draw_tabs(ui: &mut Ui, rect: Rect, view: &View, current: &mut Tab) {
     let p = view.params;
-    let effects = [&p.distortion.on, &p.chorus.on].iter().filter(|on| on.value()).count();
+    let switches =
+        [&p.distortion.on, &p.compressor.on, &p.eq.on, &p.chorus.on, &p.reverb.on];
+    let effects = switches.iter().filter(|on| on.value()).count();
     let routed = view
         .slots
         .iter()
@@ -638,17 +651,39 @@ fn draw_filter(ui: &mut Ui, rect: Rect, view: &View) {
     });
 }
 
+/// Panel of an effect, with its switch in the corner.
+fn effect_panel(
+    ui: &mut Ui,
+    rect: Rect,
+    view: &View,
+    title: &str,
+    color: Color32,
+    on: &BoolParam,
+    contents: impl FnOnce(&mut Ui),
+) {
+    panel(ui, rect, title, color, contents);
+    corner(ui, rect, title, |ui| {
+        toggle(ui, view, on, "On");
+    });
+}
+
+/// Controls in the top right corner of a panel.
+fn corner(ui: &mut Ui, panel: Rect, id: &str, contents: impl FnOnce(&mut Ui)) {
+    let rect = Rect::from_min_size(panel.right_top() + vec2(-86.0, 3.0), vec2(82.0, 20.0));
+    ui.allocate_new_ui(egui::UiBuilder::new().id_salt((id, "corner")).max_rect(rect), |ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), contents);
+    });
+}
+
 fn draw_distortion(ui: &mut Ui, rect: Rect, view: &View) {
     let d = &view.params.distortion;
-    panel(ui, rect, "DISTORTION", DISTORTION, |ui| {
+    effect_panel(ui, rect, view, "DISTORTION", DISTORTION, &d.on, |ui| {
         ui.horizontal(|ui| {
-            displays::distortion(ui, vec2(280.0, 228.0), view, DISTORTION);
-            ui.add_space(8.0);
+            displays::distortion(ui, vec2(168.0, 100.0), view, DISTORTION);
+            ui.add_space(4.0);
             ui.vertical(|ui| {
-                toggle(ui, view, &d.on, "On");
-                ui.add_space(8.0);
                 choice_row(ui, view, &d.mode, 252.0, DISTORTION);
-                ui.add_space(16.0);
+                ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     knob(ui, view, &d.mid, "Mid", DISTORTION, Destination::DistortionMid);
                     knob(ui, view, &d.high, "High", DISTORTION, Destination::DistortionHigh);
@@ -661,17 +696,68 @@ fn draw_distortion(ui: &mut Ui, rect: Rect, view: &View) {
     });
 }
 
+fn draw_compressor(ui: &mut Ui, rect: Rect, view: &View) {
+    let c = &view.params.compressor;
+    effect_panel(ui, rect, view, "COMPRESSOR", COMPRESSOR, &c.on, |ui| {
+        ui.horizontal(|ui| {
+            displays::compressor(ui, vec2(168.0, 100.0), view, COMPRESSOR);
+            ui.add_space(4.0);
+            ui.vertical(|ui| {
+                ui.add_space(36.0);
+                ui.horizontal(|ui| {
+                    knob(ui, view, &c.threshold, "Threshold", COMPRESSOR, Destination::None)
+                        .on_hover_text("Louder than this is turned down");
+                    knob(ui, view, &c.ratio, "Ratio", COMPRESSOR, Destination::None);
+                    knob(ui, view, &c.attack, "Attack", COMPRESSOR, Destination::None)
+                        .on_hover_text("Slower lets more of the pluck through");
+                    knob(ui, view, &c.release, "Release", COMPRESSOR, Destination::None);
+                    knob(ui, view, &c.makeup, "Gain", COMPRESSOR, Destination::None);
+                });
+            });
+        });
+    });
+}
+
+fn draw_eq(ui: &mut Ui, rect: Rect, view: &View) {
+    let e = &view.params.eq;
+    effect_panel(ui, rect, view, "EQ", EQ, &e.on, |ui| {
+        displays::eq(ui, vec2(rect.width() - 14.0, 40.0), e, EQ);
+        ui.horizontal(|ui| {
+            knob(ui, view, &e.low_gain, "Low", EQ, Destination::None);
+            knob(ui, view, &e.low_freq, "Low freq", EQ, Destination::None);
+            knob(ui, view, &e.mid_gain, "Mid", EQ, Destination::None);
+            knob(ui, view, &e.mid_freq, "Mid freq", EQ, Destination::None);
+            knob(ui, view, &e.mid_q, "Mid Q", EQ, Destination::None)
+                .on_hover_text("Higher is narrower");
+            knob(ui, view, &e.high_gain, "High", EQ, Destination::None);
+            knob(ui, view, &e.high_freq, "High freq", EQ, Destination::None);
+        });
+    });
+}
+
 fn draw_chorus(ui: &mut Ui, rect: Rect, view: &View) {
     let c = &view.params.chorus;
-    panel(ui, rect, "CHORUS", CHORUS, |ui| {
-        displays::chorus(ui, vec2(368.0, 100.0), c, CHORUS);
-        ui.add_space(8.0);
-        toggle(ui, view, &c.on, "On");
-        ui.add_space(8.0);
+    effect_panel(ui, rect, view, "CHORUS", CHORUS, &c.on, |ui| {
+        displays::chorus(ui, vec2(rect.width() - 14.0, 40.0), c, CHORUS);
         ui.horizontal(|ui| {
             knob(ui, view, &c.rate, "Rate", CHORUS, Destination::None);
             knob(ui, view, &c.depth, "Depth", CHORUS, Destination::None);
             knob(ui, view, &c.mix, "Mix", CHORUS, Destination::ChorusMix);
+        });
+    });
+}
+
+fn draw_reverb(ui: &mut Ui, rect: Rect, view: &View) {
+    let r = &view.params.reverb;
+    effect_panel(ui, rect, view, "REVERB", REVERB, &r.on, |ui| {
+        displays::reverb(ui, vec2(rect.width() - 14.0, 40.0), r, REVERB);
+        ui.horizontal(|ui| {
+            knob(ui, view, &r.decay, "Decay", REVERB, Destination::None);
+            knob(ui, view, &r.damp, "Damp", REVERB, Destination::None)
+                .on_hover_text("Highs above this die out faster");
+            knob(ui, view, &r.low_cut, "Low cut", REVERB, Destination::None)
+                .on_hover_text("No reverb below this: keeps the low end clear");
+            knob(ui, view, &r.mix, "Mix", REVERB, Destination::ReverbMix);
         });
     });
 }
@@ -689,12 +775,9 @@ fn draw_adsr(ui: &mut Ui, rect: Rect, view: &View) {
             knob(ui, view, &a.release, "Release", color, Destination::None);
         });
     });
-    let corner = Rect::from_min_size(rect.right_top() + vec2(-86.0, 3.0), vec2(82.0, 20.0));
-    ui.allocate_new_ui(egui::UiBuilder::new().id_salt("amp").max_rect(corner), |ui| {
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            toggle(ui, view, &a.amp, "To volume")
-                .on_hover_text("The ADSR shapes the volume, instead of the string");
-        });
+    corner(ui, rect, "ADSR", |ui| {
+        toggle(ui, view, &a.amp, "To volume")
+            .on_hover_text("The ADSR shapes the volume, instead of the string");
     });
 }
 

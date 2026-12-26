@@ -8,7 +8,10 @@ use nih_plug::prelude::*;
 use nih_plug_egui::EguiState;
 
 use crate::dsp::{FilterMode, MAX_UNISON, Shape, Tracking};
-use crate::effects::{ChorusSettings, DistortionMode, DistortionSettings};
+use crate::effects::{
+    ChorusSettings, CompressorSettings, DistortionMode, DistortionSettings, EqSettings,
+    ReverbSettings,
+};
 use crate::modulation::{AdsrSettings, Destination, LfoShape, SLOT_COUNT, SOURCE_COUNT, Slot, Source};
 use crate::presets::Preset;
 use crate::synth::{BassSynth, LfoSettings, OscSettings, Settings};
@@ -104,6 +107,7 @@ param_enum!(Destination {
     DistortionMid = "dist-mid", "Dist Mid";
     DistortionHigh = "dist-high", "Dist High";
     ChorusMix = "chorus-mix", "Chorus Mix";
+    ReverbMix = "reverb-mix", "Reverb Mix";
 });
 
 /// LFO rate: free, or locked to the tempo of the project.
@@ -196,6 +200,35 @@ fn decibels(name: &str, default_gain: f32, min_db: f32, max_db: f32) -> FloatPar
     .with_unit(" dB")
     .with_value_to_string(formatters::v2s_f32_gain_to_db(1))
     .with_string_to_value(formatters::s2v_f32_gain_to_db())
+}
+
+/// For values kept in decibels, unlike `decibels`.
+fn gain_db(name: &str, default: f32, min: f32, max: f32) -> FloatParam {
+    FloatParam::new(name, default, FloatRange::Linear { min, max })
+        .with_smoother(SmoothingStyle::Linear(20.0))
+        .with_unit(" dB")
+        .with_step_size(0.1)
+}
+
+fn skewed(name: &str, default: f32, min: f32, max: f32) -> FloatParam {
+    let factor = FloatRange::skew_factor(-1.5);
+    FloatParam::new(name, default, FloatRange::Skewed { min, max, factor })
+        .with_smoother(SmoothingStyle::Logarithmic(20.0))
+        .with_step_size(0.01)
+}
+
+fn seconds(name: &str, default: f32, min: f32, max: f32) -> FloatParam {
+    skewed(name, default, min, max).with_unit(" s")
+}
+
+fn ratio(name: &str, default: f32) -> FloatParam {
+    skewed(name, default, 1.0, 20.0)
+        .with_value_to_string(formatters::v2s_compression_ratio(1))
+        .with_string_to_value(formatters::s2v_compression_ratio())
+}
+
+fn quality(name: &str, default: f32) -> FloatParam {
+    skewed(name, default, 0.3, 8.0)
 }
 
 // ─── Parameter groups ──────────────────────────────────────────────────────
@@ -468,6 +501,142 @@ impl DistortionParams {
 }
 
 #[derive(Params)]
+pub struct CompressorParams {
+    #[id = "cmpon"]
+    pub on: BoolParam,
+    #[id = "cmpthr"]
+    pub threshold: FloatParam,
+    #[id = "cmprat"]
+    pub ratio: FloatParam,
+    #[id = "cmpatk"]
+    pub attack: FloatParam,
+    #[id = "cmprel"]
+    pub release: FloatParam,
+    #[id = "cmpgn"]
+    pub makeup: FloatParam,
+}
+
+impl CompressorParams {
+    fn new(d: &CompressorSettings) -> Self {
+        Self {
+            on: BoolParam::new("Compressor", d.on),
+            threshold: gain_db("Compressor threshold", d.threshold_db, -48.0, 0.0),
+            ratio: ratio("Compressor ratio", d.ratio),
+            attack: milliseconds("Compressor attack", d.attack_s, 100.0),
+            release: milliseconds("Compressor release", d.release_s, 1000.0),
+            makeup: gain_db("Compressor gain", d.makeup_db, 0.0, 24.0),
+        }
+    }
+
+    fn next(&self, steps: u32) -> CompressorSettings {
+        CompressorSettings {
+            on: self.on.value(),
+            threshold_db: self.threshold.smoothed.next_step(steps),
+            ratio: self.ratio.smoothed.next_step(steps),
+            attack_s: self.attack.value() / 1000.0,
+            release_s: self.release.value() / 1000.0,
+            makeup_db: self.makeup.smoothed.next_step(steps),
+        }
+    }
+
+    /// As set now, for display.
+    pub fn settings(&self) -> CompressorSettings {
+        CompressorSettings {
+            on: self.on.value(),
+            threshold_db: self.threshold.value(),
+            ratio: self.ratio.value(),
+            attack_s: self.attack.value() / 1000.0,
+            release_s: self.release.value() / 1000.0,
+            makeup_db: self.makeup.value(),
+        }
+    }
+
+    fn load(&self, setter: &ParamSetter, compressor: CompressorSettings) {
+        let CompressorSettings { on, threshold_db, ratio, attack_s, release_s, makeup_db } = compressor;
+        set(setter, &self.on, on);
+        set(setter, &self.threshold, threshold_db);
+        set(setter, &self.ratio, ratio);
+        set(setter, &self.attack, attack_s * 1000.0);
+        set(setter, &self.release, release_s * 1000.0);
+        set(setter, &self.makeup, makeup_db);
+    }
+}
+
+#[derive(Params)]
+pub struct EqParams {
+    #[id = "eqon"]
+    pub on: BoolParam,
+    #[id = "eqlhz"]
+    pub low_freq: FloatParam,
+    #[id = "eqldb"]
+    pub low_gain: FloatParam,
+    #[id = "eqmhz"]
+    pub mid_freq: FloatParam,
+    #[id = "eqmdb"]
+    pub mid_gain: FloatParam,
+    #[id = "eqmq"]
+    pub mid_q: FloatParam,
+    #[id = "eqhhz"]
+    pub high_freq: FloatParam,
+    #[id = "eqhdb"]
+    pub high_gain: FloatParam,
+}
+
+impl EqParams {
+    fn new(d: &EqSettings) -> Self {
+        Self {
+            on: BoolParam::new("EQ", d.on),
+            low_freq: hertz("EQ low frequency", d.low_hz, 40.0, 400.0),
+            low_gain: gain_db("EQ low gain", d.low_db, -15.0, 15.0),
+            mid_freq: hertz("EQ mid frequency", d.mid_hz, 150.0, 6000.0),
+            mid_gain: gain_db("EQ mid gain", d.mid_db, -15.0, 15.0),
+            mid_q: quality("EQ mid width", d.mid_q),
+            high_freq: hertz("EQ high frequency", d.high_hz, 1500.0, 12_000.0),
+            high_gain: gain_db("EQ high gain", d.high_db, -15.0, 15.0),
+        }
+    }
+
+    fn next(&self, steps: u32) -> EqSettings {
+        EqSettings {
+            on: self.on.value(),
+            low_hz: self.low_freq.smoothed.next_step(steps),
+            low_db: self.low_gain.smoothed.next_step(steps),
+            mid_hz: self.mid_freq.smoothed.next_step(steps),
+            mid_db: self.mid_gain.smoothed.next_step(steps),
+            mid_q: self.mid_q.smoothed.next_step(steps),
+            high_hz: self.high_freq.smoothed.next_step(steps),
+            high_db: self.high_gain.smoothed.next_step(steps),
+        }
+    }
+
+    /// As set now, for display.
+    pub fn settings(&self) -> EqSettings {
+        EqSettings {
+            on: self.on.value(),
+            low_hz: self.low_freq.value(),
+            low_db: self.low_gain.value(),
+            mid_hz: self.mid_freq.value(),
+            mid_db: self.mid_gain.value(),
+            mid_q: self.mid_q.value(),
+            high_hz: self.high_freq.value(),
+            high_db: self.high_gain.value(),
+        }
+    }
+
+    fn load(&self, setter: &ParamSetter, eq: EqSettings) {
+        let EqSettings { on, low_hz, low_db, mid_hz, mid_db, mid_q, high_hz, high_db } = eq;
+        set(setter, &self.on, on);
+        set(setter, &self.low_freq, low_hz);
+        set(setter, &self.low_gain, low_db);
+        set(setter, &self.mid_freq, mid_hz);
+        set(setter, &self.mid_gain, mid_db);
+        set(setter, &self.mid_q, mid_q);
+        set(setter, &self.high_freq, high_hz);
+        set(setter, &self.high_gain, high_db);
+    }
+}
+
+#[derive(Params)]
 pub struct ChorusParams {
     #[id = "choon"]
     pub on: BoolParam,
@@ -510,6 +679,51 @@ impl ChorusParams {
         set(setter, &self.on, on);
         set(setter, &self.rate, rate_hz);
         set(setter, &self.depth, depth);
+        set(setter, &self.mix, mix);
+    }
+}
+
+#[derive(Params)]
+pub struct ReverbParams {
+    #[id = "revon"]
+    pub on: BoolParam,
+    #[id = "revdec"]
+    pub decay: FloatParam,
+    #[id = "revdmp"]
+    pub damp: FloatParam,
+    #[id = "revcut"]
+    pub low_cut: FloatParam,
+    #[id = "revmix"]
+    pub mix: FloatParam,
+}
+
+impl ReverbParams {
+    fn new(d: &ReverbSettings) -> Self {
+        Self {
+            on: BoolParam::new("Reverb", d.on),
+            decay: seconds("Reverb decay", d.decay_s, 0.2, 10.0),
+            damp: hertz("Reverb damping", d.damp_hz, 500.0, 16_000.0),
+            low_cut: hertz("Reverb low cut", d.low_cut_hz, 20.0, 1000.0),
+            mix: percent("Reverb mix", d.mix),
+        }
+    }
+
+    fn next(&self, steps: u32) -> ReverbSettings {
+        ReverbSettings {
+            on: self.on.value(),
+            decay_s: self.decay.smoothed.next_step(steps),
+            damp_hz: self.damp.smoothed.next_step(steps),
+            low_cut_hz: self.low_cut.smoothed.next_step(steps),
+            mix: self.mix.smoothed.next_step(steps),
+        }
+    }
+
+    fn load(&self, setter: &ParamSetter, reverb: ReverbSettings) {
+        let ReverbSettings { on, decay_s, damp_hz, low_cut_hz, mix } = reverb;
+        set(setter, &self.on, on);
+        set(setter, &self.decay, decay_s);
+        set(setter, &self.damp, damp_hz);
+        set(setter, &self.low_cut, low_cut_hz);
         set(setter, &self.mix, mix);
     }
 }
@@ -568,8 +782,14 @@ pub struct SynthParams {
 
     #[nested(group = "Distortion")]
     pub distortion: DistortionParams,
+    #[nested(group = "Compressor")]
+    pub compressor: CompressorParams,
+    #[nested(group = "EQ")]
+    pub eq: EqParams,
     #[nested(group = "Chorus")]
     pub chorus: ChorusParams,
+    #[nested(group = "Reverb")]
+    pub reverb: ReverbParams,
 
     #[id = "envatk"]
     pub env_attack: FloatParam,
@@ -630,7 +850,10 @@ impl Default for SynthParams {
             env_amount: percent("Touch > filter", d.env_amount),
 
             distortion: DistortionParams::new(&d.distortion),
+            compressor: CompressorParams::new(&d.compressor),
+            eq: EqParams::new(&d.eq),
             chorus: ChorusParams::new(&d.chorus),
+            reverb: ReverbParams::new(&d.reverb),
 
             env_attack: milliseconds("Follower attack", d.env_attack_s, 1000.0),
             env_release: milliseconds("Follower release", d.env_release_s, 3000.0),
@@ -736,7 +959,10 @@ impl SynthParams {
             resonance,
             env_amount,
             distortion,
+            compressor,
+            eq,
             chorus,
+            reverb,
             env_attack_s,
             env_release_s,
             adsr,
@@ -759,7 +985,10 @@ impl SynthParams {
         set(setter, &self.resonance, resonance);
         set(setter, &self.env_amount, env_amount);
         self.distortion.load(setter, distortion);
+        self.compressor.load(setter, compressor);
+        self.eq.load(setter, eq);
         self.chorus.load(setter, chorus);
+        self.reverb.load(setter, reverb);
         set(setter, &self.env_attack, env_attack_s * 1000.0);
         set(setter, &self.env_release, env_release_s * 1000.0);
         self.adsr.load(setter, adsr);
@@ -818,7 +1047,10 @@ impl SynthParams {
             resonance: self.resonance.smoothed.next_step(steps),
             env_amount: self.env_amount.smoothed.next_step(steps),
             distortion: self.distortion.next(steps),
+            compressor: self.compressor.next(steps),
+            eq: self.eq.next(steps),
             chorus: self.chorus.next(steps),
+            reverb: self.reverb.next(steps),
             env_attack_s: self.env_attack.value() / 1000.0,
             env_release_s: self.env_release.value() / 1000.0,
             adsr: self.adsr.next(steps),
@@ -840,6 +1072,8 @@ pub struct SynthStatus {
     pub midi_note: AtomicI32,
     pub level: AtomicF32,
     pub cutoff_hz: AtomicF32,
+    /// Gain of the compressor, 0 or negative.
+    pub compression_db: AtomicF32,
     pub lfo_phases: [AtomicF32; 2],
     /// Indexed by `Source`.
     pub sources: [AtomicF32; SOURCE_COUNT],
@@ -851,6 +1085,7 @@ impl Default for SynthStatus {
             midi_note: AtomicI32::new(i32::MIN),
             level: AtomicF32::new(0.0),
             cutoff_hz: AtomicF32::new(0.0),
+            compression_db: AtomicF32::new(0.0),
             lfo_phases: Default::default(),
             sources: Default::default(),
         }
@@ -863,6 +1098,7 @@ impl SynthStatus {
         self.midi_note.store(note, Ordering::Relaxed);
         self.level.store(synth.level(), Ordering::Relaxed);
         self.cutoff_hz.store(synth.cutoff_hz(), Ordering::Relaxed);
+        self.compression_db.store(synth.compression_db(), Ordering::Relaxed);
         for (shared, phase) in self.lfo_phases.iter().zip(synth.lfo_phases()) {
             shared.store(phase, Ordering::Relaxed);
         }
@@ -921,6 +1157,22 @@ mod tests {
                 (&p.distortion.high, s.distortion.high),
                 (&p.distortion.low_split, s.distortion.low_split_hz),
                 (&p.distortion.high_split, s.distortion.high_split_hz),
+                (&p.compressor.threshold, s.compressor.threshold_db),
+                (&p.compressor.ratio, s.compressor.ratio),
+                (&p.compressor.attack, s.compressor.attack_s * 1000.0),
+                (&p.compressor.release, s.compressor.release_s * 1000.0),
+                (&p.compressor.makeup, s.compressor.makeup_db),
+                (&p.eq.low_freq, s.eq.low_hz),
+                (&p.eq.low_gain, s.eq.low_db),
+                (&p.eq.mid_freq, s.eq.mid_hz),
+                (&p.eq.mid_gain, s.eq.mid_db),
+                (&p.eq.mid_q, s.eq.mid_q),
+                (&p.eq.high_freq, s.eq.high_hz),
+                (&p.eq.high_gain, s.eq.high_db),
+                (&p.reverb.decay, s.reverb.decay_s),
+                (&p.reverb.damp, s.reverb.damp_hz),
+                (&p.reverb.low_cut, s.reverb.low_cut_hz),
+                (&p.reverb.mix, s.reverb.mix),
                 (&p.chorus.rate, s.chorus.rate_hz),
                 (&p.chorus.depth, s.chorus.depth),
                 (&p.chorus.mix, s.chorus.mix),

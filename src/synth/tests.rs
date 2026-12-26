@@ -110,7 +110,10 @@ fn survives_every_modulation_at_full_depth() {
                 settings.drive = 1.0;
                 settings.resonance = 1.0;
                 settings.distortion.on = true;
+                settings.compressor.on = true;
+                settings.eq.on = true;
                 settings.chorus.on = true;
+                settings.reverb.on = true;
                 settings.mods[0] = Slot::new(source, destination, amount);
                 let mut synth = BassSynth::new(SR);
                 for x in pluck(55.0, 0.2, SR) {
@@ -136,7 +139,10 @@ fn every_destination_changes_the_sound() {
         settings.osc_b.unison = 3;
         settings.fm = 0.3;
         settings.distortion.on = true;
+        settings.compressor.on = true;
+        settings.eq.on = true;
         settings.chorus.on = true;
+        settings.reverb.on = true;
         // Makes both LFO rates audible.
         settings.mods[1] = Slot::new(Source::Lfo1, Destination::Cutoff, 0.3);
         settings.mods[2] = Slot::new(Source::Lfo2, Destination::Cutoff, 0.3);

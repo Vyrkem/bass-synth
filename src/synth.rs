@@ -6,7 +6,8 @@ use crate::dsp::{
     EnvelopeFollower, FilterMode, PitchTracker, Shape, Svf, SvfCoeffs, Tracking, UnisonOscillator,
 };
 use crate::effects::{
-    Chorus, ChorusSettings, Distortion, DistortionMode, DistortionSettings,
+    Chorus, ChorusSettings, Compressor, CompressorSettings, Distortion, DistortionMode,
+    DistortionSettings, Eq, EqSettings, Reverb, ReverbSettings,
 };
 use crate::modulation::{
     Adsr, AdsrSettings, DESTINATION_COUNT, Destination, Lfo, LfoShape, Noise, SLOT_COUNT, SOURCE_COUNT, Slot, Source,
@@ -79,7 +80,10 @@ pub struct Settings {
     pub env_amount: f32,
 
     pub distortion: DistortionSettings,
+    pub compressor: CompressorSettings,
+    pub eq: EqSettings,
     pub chorus: ChorusSettings,
+    pub reverb: ReverbSettings,
 
     /// Extra attack and release of the envelope used as a modulation source.
     pub env_attack_s: f32,
@@ -138,7 +142,32 @@ impl Settings {
             low_split_hz: 150.0,
             high_split_hz: 2000.0,
         },
+        compressor: CompressorSettings {
+            on: false,
+            threshold_db: -24.0,
+            ratio: 4.0,
+            attack_s: 0.01,
+            release_s: 0.15,
+            makeup_db: 6.0,
+        },
+        eq: EqSettings {
+            on: false,
+            low_hz: 100.0,
+            low_db: 0.0,
+            mid_hz: 700.0,
+            mid_db: 0.0,
+            mid_q: 1.0,
+            high_hz: 4000.0,
+            high_db: 0.0,
+        },
         chorus: ChorusSettings { on: false, rate_hz: 0.6, depth: 0.5, mix: 0.5 },
+        reverb: ReverbSettings {
+            on: false,
+            decay_s: 1.5,
+            damp_hz: 5000.0,
+            low_cut_hz: 200.0,
+            mix: 0.25,
+        },
         env_attack_s: 0.0,
         env_release_s: 0.0,
         adsr: AdsrSettings {
@@ -201,6 +230,7 @@ struct Controls {
     distortion_mid: f32,
     distortion_high: f32,
     chorus_mix: f32,
+    reverb_mix: f32,
     volume: f32,
 }
 
@@ -214,7 +244,10 @@ pub struct BassSynth {
     noise: Noise,
     filters: [Svf; 2],
     distortion: Distortion,
+    compressor: Compressor,
+    eq: Eq,
     chorus: Chorus,
+    reverb: Reverb,
     lfos: [Lfo; 2],
     adsr: Adsr,
     /// Level at the start of the note, and seconds elapsed since.
@@ -256,7 +289,10 @@ impl BassSynth {
             noise: Noise::new(0x1234_5678),
             filters: Default::default(),
             distortion: Distortion::new(sample_rate),
+            compressor: Compressor::new(sample_rate),
+            eq: Eq::new(sample_rate),
             chorus: Chorus::new(sample_rate),
+            reverb: Reverb::new(sample_rate),
             lfos: [Lfo::new(0x9E37_79B9), Lfo::new(0x7F4A_7C15)],
             adsr: Adsr::default(),
             velocity: 0.0,
@@ -284,6 +320,7 @@ impl BassSynth {
                 distortion_mid: 0.0,
                 distortion_high: 0.0,
                 chorus_mix: 0.0,
+                reverb_mix: 0.0,
                 volume: 0.0,
             },
             volume: 0.0,
@@ -296,7 +333,10 @@ impl BassSynth {
         self.follower.reset();
         self.filters = Default::default();
         self.distortion.reset();
+        self.compressor.reset();
+        self.eq.reset();
         self.chorus.reset();
+        self.reverb.reset();
         self.adsr.reset();
         self.volume = 0.0;
         self.gate_open = false;
@@ -332,6 +372,11 @@ impl BassSynth {
 
     pub fn lfo_phases(&self) -> [f32; 2] {
         [self.lfos[0].phase(), self.lfos[1].phase()]
+    }
+
+    /// Gain applied by the compressor, without makeup: 0 or negative.
+    pub fn compression_db(&self) -> f32 {
+        self.compressor.reduction_db()
     }
 
     /// Filter cutoff after all modulations.
@@ -390,8 +435,11 @@ impl BassSynth {
         self.volume += (self.controls.volume - self.volume) / CONTROL_INTERVAL as f32;
         let (voice, direct_sub) = if silent { ([0.0; 2], 0.0) } else { self.voice(s) };
 
-        // Runs in silence too, to let its tail ring.
-        let wet = self.chorus.process(voice, &s.chorus, self.controls.chorus_mix);
+        // They run in silence too, to let their tails ring.
+        let wet = self.compressor.process(voice, &s.compressor);
+        let wet = self.eq.process(wet, &s.eq);
+        let wet = self.chorus.process(wet, &s.chorus, self.controls.chorus_mix);
+        let wet = self.reverb.process(wet, &s.reverb, self.controls.reverb_mix);
         // tanh tames the resonance peaks and adds a little warmth.
         wet.map(|y| (y + direct_sub).tanh())
     }
@@ -485,6 +533,12 @@ impl BassSynth {
         if s.distortion.on {
             self.distortion.configure(&s.distortion);
         }
+        if s.eq.on {
+            self.eq.configure(&s.eq);
+        }
+        if s.reverb.on {
+            self.reverb.configure(&s.reverb);
+        }
         let volume = if s.adsr.amp {
             self.velocity.powf(s.dynamics) * self.adsr.value()
         } else {
@@ -502,6 +556,7 @@ impl BassSynth {
             distortion_mid: m(Destination::DistortionMid, s.distortion.mid),
             distortion_high: m(Destination::DistortionHigh, s.distortion.high),
             chorus_mix: m(Destination::ChorusMix, s.chorus.mix),
+            reverb_mix: m(Destination::ReverbMix, s.reverb.mix),
             volume: m(Destination::Volume, volume),
         };
     }
