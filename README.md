@@ -69,6 +69,22 @@ The engine (`dsp`, `synth`, `modulation`, `effects`, `midi`, `presets`) does not
 depend on the plugin framework, [nih-plug](https://github.com/robbert-vdh/nih-plug).
 It neither allocates nor locks on the audio thread.
 
+| To change | Look at |
+|---|---|
+| When a note starts, ends or repeats | `src/dsp/tracker/mod.rs`, constants at the top |
+| How the pitch is measured (YIN) | `src/dsp/tracker/yin.rs` |
+| Waveforms, filter, envelope follower | `src/dsp/` |
+| The order of the sound chain | `voice` in `src/synth.rs` |
+| Distortion, chorus | `src/effects.rs` |
+| LFOs, ADSR, modulation destinations | `src/modulation.rs` |
+| Notes sent as MIDI | `src/midi.rs` |
+| Factory presets | `src/presets.rs` |
+| Knobs: range, default value, name | `src/params.rs` |
+| The window | `src/ui/` |
+
+The tests play synthetic strings through the whole synth: run them after every
+change to the tracker.
+
 ```sh
 cargo test --release --lib
 ```

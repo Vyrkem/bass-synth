@@ -1,237 +1,27 @@
-//! DSP building blocks. Nothing here allocates outside of the constructors.
+//! Finds the note being played. Every few milliseconds:
+//!
+//! 1. `follow_level` tells attacks from fading notes;
+//! 2. `Yin` measures the pitch;
+//! 3. `confirm` decides whether it is the held note, a new one, or noise;
+//! 4. `explain_attack` recognizes the same note played again.
+//!
+//! The constants below are the settings to experiment with. The tests in
+//! `synth/tests.rs` tell what a change breaks.
 
-use std::f32::consts::{PI, TAU};
+mod yin;
 
-/// One-pole smoothing coefficient for a given time constant.
-fn one_pole_coeff(time_s: f32, sample_rate: f32) -> f32 {
-    1.0 - (-1.0 / (time_s * sample_rate)).exp()
-}
-
-// ─── State-variable filter ─────────────────────────────────────────────────
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum FilterMode {
-    Lowpass,
-    Bandpass,
-    Highpass,
-    Notch,
-}
-
-/// Filter tuning, separate from its state so that channels can share it.
-#[derive(Clone, Copy)]
-pub struct SvfCoeffs {
-    g: f32,
-    k: f32,
-    a1: f32,
-}
-
-impl SvfCoeffs {
-    /// `q` = 0.707 is flat; higher values resonate.
-    pub fn new(cutoff_hz: f32, q: f32, sample_rate: f32) -> Self {
-        let g = (PI * cutoff_hz.clamp(10.0, sample_rate * 0.45) / sample_rate).tan();
-        let k = 1.0 / q;
-        Self { g, k, a1: 1.0 / (1.0 + g * (g + k)) }
-    }
-}
-
-/// Zero-delay-feedback state-variable filter (Zavalishin / Simper form).
-/// Stays stable when the cutoff is modulated quickly.
-#[derive(Clone, Copy, Default)]
-pub struct Svf {
-    ic1: f32,
-    ic2: f32,
-}
-
-impl Svf {
-    /// Returns the band-pass and low-pass outputs.
-    fn step(&mut self, input: f32, c: &SvfCoeffs) -> (f32, f32) {
-        let a2 = c.g * c.a1;
-        let v3 = input - self.ic2;
-        let band = c.a1 * self.ic1 + a2 * v3;
-        let low = self.ic2 + a2 * self.ic1 + c.g * a2 * v3;
-        self.ic1 = 2.0 * band - self.ic1;
-        self.ic2 = 2.0 * low - self.ic2;
-        (band, low)
-    }
-
-    /// Changes the phase only.
-    pub fn allpass(&mut self, input: f32, c: &SvfCoeffs) -> f32 {
-        let (band, _) = self.step(input, c);
-        input - 2.0 * c.k * band
-    }
-
-    pub fn process(&mut self, input: f32, c: &SvfCoeffs, mode: FilterMode) -> f32 {
-        let (band, low) = self.step(input, c);
-        match mode {
-            FilterMode::Lowpass => low,
-            FilterMode::Bandpass => c.k * band,
-            FilterMode::Highpass => input - c.k * band - low,
-            FilterMode::Notch => input - c.k * band,
-        }
-    }
-}
-
-// ─── Envelope follower ─────────────────────────────────────────────────────
-
-const ENV_ATTACK_S: f32 = 0.001;
-const ENV_RELEASE_S: f32 = 0.08;
-/// Second stage that removes the ripple left at twice the note frequency.
-const ENV_SMOOTH_S: f32 = 0.004;
-
-pub struct EnvelopeFollower {
-    attack: f32,
-    release: f32,
-    smooth: f32,
-    peak: f32,
-    out: f32,
-}
-
-impl EnvelopeFollower {
-    pub fn new(sample_rate: f32) -> Self {
-        Self {
-            attack: one_pole_coeff(ENV_ATTACK_S, sample_rate),
-            release: one_pole_coeff(ENV_RELEASE_S, sample_rate),
-            smooth: one_pole_coeff(ENV_SMOOTH_S, sample_rate),
-            peak: 0.0,
-            out: 0.0,
-        }
-    }
-
-    pub fn reset(&mut self) {
-        self.peak = 0.0;
-        self.out = 0.0;
-    }
-
-    pub fn process(&mut self, input: f32) -> f32 {
-        let x = input.abs();
-        let coeff = if x > self.peak { self.attack } else { self.release };
-        self.peak += coeff * (x - self.peak);
-        self.out += self.smooth * (self.peak - self.out);
-        self.out
-    }
-}
-
-// ─── Oscillator ────────────────────────────────────────────────────────────
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Shape {
-    Saw,
-    Square,
-    Triangle,
-    Sine,
-}
-
-impl Shape {
-    /// Value in -1..=1 for a phase in 0..=1, anti-aliased for a phase
-    /// increment of `dt` per sample (0 = exact shape).
-    pub fn value(self, t: f32, dt: f32) -> f32 {
-        match self {
-            Shape::Saw => 2.0 * t - 1.0 - poly_blep(t, dt),
-            Shape::Square => {
-                let naive = if t < 0.5 { 1.0 } else { -1.0 };
-                naive + poly_blep(t, dt) - poly_blep((t + 0.5).fract(), dt)
-            }
-            // Harmonics fall fast enough to need no correction at bass pitch.
-            Shape::Triangle => 1.0 - 4.0 * ((t + 0.25).fract() - 0.5).abs(),
-            Shape::Sine => (TAU * t).sin(),
-        }
-    }
-}
-
-pub const MAX_UNISON: usize = 7;
-
-/// Oscillator made of up to `MAX_UNISON` detuned copies spread in stereo.
-pub struct UnisonOscillator {
-    phases: [f32; MAX_UNISON],
-    increments: [f32; MAX_UNISON],
-    /// Left and right gains.
-    pans: [[f32; 2]; MAX_UNISON],
-    voices: usize,
-}
-
-impl UnisonOscillator {
-    pub fn new() -> Self {
-        Self {
-            // Golden-ratio phases: the copies never start all in phase.
-            phases: std::array::from_fn(|i| (i as f32 * 0.618_034).fract()),
-            increments: [0.0; MAX_UNISON],
-            pans: [[1.0; 2]; MAX_UNISON],
-            voices: 1,
-        }
-    }
-
-    /// `detune_cents` separates the lowest and highest copies; `width` 0..=1.
-    pub fn configure(
-        &mut self,
-        freq: f32,
-        voices: usize,
-        detune_cents: f32,
-        width: f32,
-        sample_rate: f32,
-    ) {
-        self.voices = voices.clamp(1, MAX_UNISON);
-        // Constant power whatever the number of copies.
-        let gain = 1.0 / (self.voices as f32).sqrt();
-        for i in 0..self.voices {
-            // -1 for the lowest copy, +1 for the highest.
-            let position = if self.voices == 1 {
-                0.0
-            } else {
-                2.0 * i as f32 / (self.voices - 1) as f32 - 1.0
-            };
-            let ratio = (position * detune_cents / 2400.0).exp2();
-            self.increments[i] = (freq * ratio / sample_rate).clamp(0.0, 0.45);
-            self.pans[i] = [
-                gain * (1.0 - width * position.max(0.0)),
-                gain * (1.0 - width * (-position).max(0.0)),
-            ];
-        }
-    }
-
-    /// `phase_mod` is in cycles.
-    pub fn process(&mut self, shape: Shape, phase_mod: f32) -> [f32; 2] {
-        let mut out = [0.0; 2];
-        for i in 0..self.voices {
-            let dt = self.increments[i];
-            let t = self.phases[i] + phase_mod;
-            let y = shape.value(t - t.floor(), dt);
-            out[0] += y * self.pans[i][0];
-            out[1] += y * self.pans[i][1];
-            self.phases[i] = (self.phases[i] + dt).fract();
-        }
-        out
-    }
-}
-
-/// Rounds off the discontinuity at phase 0 to reduce aliasing.
-fn poly_blep(t: f32, dt: f32) -> f32 {
-    if t < dt {
-        let x = t / dt;
-        2.0 * x - x * x - 1.0
-    } else if t > 1.0 - dt {
-        let x = (t - 1.0) / dt;
-        x * x + 2.0 * x + 1.0
-    } else {
-        0.0
-    }
-}
-
-// ─── Pitch tracker ─────────────────────────────────────────────────────────
+use super::filter::{FilterMode, Svf, SvfCoeffs};
+use yin::{Estimate, MIX_DIP, MIXED_THRESHOLD, YIN_THRESHOLD, Yin};
 
 /// YIN runs at roughly this rate; the bass fundamental needs no more.
 const ANALYSIS_RATE_HZ: f32 = 6000.0;
 const ANTI_ALIAS_HZ: f32 = 1000.0;
-/// Below the low B of a 5-string (30.9 Hz).
-const MIN_FREQ_HZ: f32 = 28.0;
-/// Covers the natural harmonics above the last fret.
-const MAX_FREQ_HZ: f32 = 800.0;
 /// Length of signal compared with its delayed copy.
 const WINDOW_S: f32 = 0.030;
 /// The longest a `Tuning` may ask for.
 const LONGEST_WINDOW_S: f32 = 0.035;
 /// Decimated samples between two analyses (~2.7 ms).
 const HOP: usize = 16;
-const YIN_THRESHOLD: f32 = 0.15;
 const SAME_NOTE_SEMITONES: f32 = 0.5;
 /// Without a pluck (hammer-on, slide), a new note must also be steady: hum
 /// drags the pitch of a dying note around, a fretted note stays in place.
@@ -271,7 +61,6 @@ const DOUBTFUL_DRIFT_SEMITONES: f32 = 0.25;
 /// When a new note rings over an old one, no dip is deep. Past this delay
 /// after the attack, settle for the best dip that is not the old note.
 const MIXED_DELAY_S: f32 = 0.05;
-const MIXED_THRESHOLD: f32 = 0.5;
 const MIXED_CONFIRMATIONS: u32 = 6;
 
 /// Time needed to lock on a note: a fixed part, and some periods of it. An
@@ -289,12 +78,6 @@ const PLUCK_GAP_S: f32 = 0.02;
 /// If the pitch is still blurred by then, by two strings ringing together,
 /// give up: playing the old note again would be worse than nothing.
 const LOCK_LONGEST_S: f32 = 0.15;
-
-/// Two strings together repeat at a lower common pitch, often an octave under
-/// the new note. A dip that is not clean, with another one this deep at half
-/// the period, is such a mix. A single string has a clean dip.
-const MIX_DIP: f32 = 0.05;
-const MIX_HALF_DIP: f32 = 0.35;
 
 /// How the tracker trades speed for tolerance to untidy playing.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -342,7 +125,7 @@ pub struct PitchTracker {
     hop_count: usize,
 
     window: usize,
-    diff: Vec<f32>,
+    yin: Yin,
 
     candidate: f32,
     confirmations: u32,
@@ -373,7 +156,7 @@ pub struct PitchTracker {
     over: bool,
     /// Mean square of the level.
     average_power: f32,
-    /// `detect_mixed` has already found a note since the last attack.
+    /// `Yin::mixed_pitch` has already found a note since the last attack.
     mixed_found: bool,
 }
 
@@ -381,9 +164,8 @@ impl PitchTracker {
     pub fn new(sample_rate: f32) -> Self {
         let decimation = (sample_rate / ANALYSIS_RATE_HZ).round().max(1.0) as usize;
         let rate = sample_rate / decimation as f32;
-        let tau_max = (rate / MIN_FREQ_HZ).ceil() as usize;
         let window = (rate * WINDOW_S) as usize;
-        let len = (rate * LONGEST_WINDOW_S) as usize + tau_max;
+        let len = (rate * LONGEST_WINDOW_S) as usize + Yin::longest_period(rate);
         Self {
             tuning: Tracking::Normal.tuning(),
             sample_rate,
@@ -397,7 +179,7 @@ impl PitchTracker {
             write_pos: 0,
             hop_count: 0,
             window,
-            diff: vec![0.0; tau_max + 1],
+            yin: Yin::new(rate),
             candidate: 0.0,
             confirmations: 0,
             current: None,
@@ -480,12 +262,13 @@ impl PitchTracker {
         let elapsed = (HOP * self.decimation) as f32 / self.sample_rate;
         self.follow_level(elapsed);
 
-        // Always run: it also fills `diff` for `detect_mixed`.
-        let clear = self.detect();
+        let rate = self.sample_rate / self.decimation as f32;
+        let window = (rate * self.tuning.window_s) as usize;
+        self.yin.compare(&self.history[self.write_pos..self.write_pos + self.len], window);
         if self.over {
             return;
         }
-        if let Some((freq, dip)) = clear {
+        if let Some(Estimate { freq, dip }) = self.yin.clear_pitch(self.current.is_some()) {
             self.unclear_for = 0.0;
             self.confirm(freq, dip, self.tuning.confirmations, elapsed);
         } else {
@@ -496,7 +279,7 @@ impl PitchTracker {
                 && attacked
                 && !self.mixed_found
                 && self.unclear_for >= MIXED_DELAY_S
-                && let Some(freq) = self.detect_mixed()
+                && let Some(freq) = self.yin.mixed_pitch(self.current)
             {
                 let before = self.current;
                 self.confirm(freq, MIXED_THRESHOLD, MIXED_CONFIRMATIONS, elapsed);
@@ -606,77 +389,6 @@ impl PitchTracker {
         self.level = level;
     }
 
-    /// YIN (de Cheveigné & Kawahara 2002) anchored on the newest samples, so
-    /// that high notes lock faster than low ones. Returns the frequency and
-    /// the depth of the dip (0 = perfectly periodic).
-    fn detect(&mut self) -> Option<(f32, f32)> {
-        let x = &self.history[self.write_pos..self.write_pos + self.len];
-        let rate = self.sample_rate / self.decimation as f32;
-        let window = (rate * self.tuning.window_s) as usize;
-        let recent = &x[self.len - window..];
-        let tau_max = self.diff.len() - 1;
-
-        // Cumulative mean normalized difference.
-        self.diff[0] = 1.0;
-        let mut running = 0.0;
-        for tau in 1..=tau_max {
-            let start = self.len - window - tau;
-            let delayed = &x[start..start + window];
-            let d: f32 = recent.iter().zip(delayed).map(|(a, b)| (a - b) * (a - b)).sum();
-            running += d;
-            self.diff[tau] = if running > 0.0 { d * tau as f32 / running } else { 1.0 };
-        }
-
-        // First dip below the threshold, followed down to its minimum.
-        let mut tau = (self.tau_min()..tau_max).find(|&t| self.diff[t] < YIN_THRESHOLD)?;
-        while tau < tau_max && self.diff[tau + 1] < self.diff[tau] {
-            tau += 1;
-        }
-        if tau == tau_max {
-            return None;
-        }
-
-        if self.current.is_some() && self.diff[tau] > MIX_DIP {
-            let half = tau / 2;
-            let around = half.saturating_sub(1).max(self.tau_min())..=half + 1;
-            if let Some(t) = around.min_by(|&a, &b| self.diff[a].total_cmp(&self.diff[b]))
-                && self.diff[t] < MIX_HALF_DIP
-            {
-                tau = t;
-            }
-        }
-        Some((self.refine(tau), self.diff[tau]))
-    }
-
-    /// Deepest dip that is not the note already held.
-    fn detect_mixed(&self) -> Option<f32> {
-        let d = &self.diff;
-        (self.tau_min()..d.len() - 1)
-            .filter(|&t| d[t] < MIXED_THRESHOLD && d[t] <= d[t - 1] && d[t] < d[t + 1])
-            .map(|t| (self.refine(t), d[t]))
-            .filter(|&(freq, _)| self.current.is_none_or(|held| !same_note(freq, held)))
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(freq, _)| freq)
-    }
-
-    fn tau_min(&self) -> usize {
-        ((self.sample_rate / self.decimation as f32 / MAX_FREQ_HZ) as usize).max(2)
-    }
-
-    /// Frequency of the dip at `tau`.
-    fn refine(&self, tau: usize) -> f32 {
-        // Parabolic interpolation: essential at this low rate, where one
-        // sample of period is more than a semitone on high notes.
-        let (a, b, c) = (self.diff[tau - 1], self.diff[tau], self.diff[tau + 1]);
-        let curvature = a - 2.0 * b + c;
-        let offset = if curvature > 0.0 {
-            (0.5 * (a - c) / curvature).clamp(-0.5, 0.5)
-        } else {
-            0.0
-        };
-        self.sample_rate / self.decimation as f32 / (tau as f32 + offset)
-    }
-
     /// Follows small moves (bends, vibrato) at once, but asks for several
     /// agreeing estimates before jumping, which rejects octave glitches.
     fn confirm(&mut self, freq: f32, dip: f32, required: u32, elapsed: f32) {
@@ -687,32 +399,43 @@ impl PitchTracker {
         // A doubtful estimate must be further away to be another note, but
         // never as far as the next fret.
         let reach = SAME_NOTE_SEMITONES + 0.3 * doubt;
-
-        if let Some(held) = self.current.filter(|&held| semitones(freq, held) < reach) {
-            let follow = 1.0 + (SLOWEST_FOLLOW - 1.0) * doubt;
-            let moved = held + (freq - held) * follow;
-            if doubt < 0.5 {
-                self.anchor = moved;
-            }
-            // Doubtful estimates must not walk away, step by step.
-            if doubt < 0.5 || semitones(moved, self.anchor) < DOUBTFUL_DRIFT_SEMITONES {
-                self.current = Some(moved);
-            }
-            self.confirmations = 0;
-            self.refused_for = 0.0;
-            return;
-        }
-
         let faded = self.level < self.peak * FADED && self.since_attack > ATTACK_S;
-        if self.current.is_some() && faded {
-            self.confirmations = 0;
-            self.refused_for += elapsed;
-            if self.refused_for >= OVER_S {
-                self.end_note();
-            }
-            return;
-        }
 
+        match self.current {
+            Some(held) if semitones(freq, held) < reach => self.follow(held, freq, doubt),
+            Some(_) if faded => self.refuse(elapsed),
+            _ => self.consider(freq, dip, required),
+        }
+    }
+
+    /// Same note: moves the held pitch towards the new estimate.
+    fn follow(&mut self, held: f32, freq: f32, doubt: f32) {
+        let follow = 1.0 + (SLOWEST_FOLLOW - 1.0) * doubt;
+        let moved = held + (freq - held) * follow;
+        if doubt < 0.5 {
+            self.anchor = moved;
+        }
+        // Doubtful estimates must not walk away, step by step.
+        if doubt < 0.5 || semitones(moved, self.anchor) < DOUBTFUL_DRIFT_SEMITONES {
+            self.current = Some(moved);
+        }
+        self.confirmations = 0;
+        self.refused_for = 0.0;
+    }
+
+    /// Another pitch behind a faded note: not a new note, but if it lasts, the
+    /// held one is over.
+    fn refuse(&mut self, elapsed: f32) {
+        self.confirmations = 0;
+        self.refused_for += elapsed;
+        if self.refused_for >= OVER_S {
+            self.end_note();
+        }
+    }
+
+    /// Another pitch that may be a new note: starts it after enough agreeing
+    /// estimates.
+    fn consider(&mut self, freq: f32, dip: f32, required: u32) {
         let plucked = self.current.is_none() || self.since_attack < ATTACK_S;
         let (required, tolerance) = if plucked {
             // Two strings ringing together: what they add up to seldom lasts.
