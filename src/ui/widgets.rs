@@ -301,7 +301,7 @@ pub fn combo<T: Enum + PartialEq + Copy + 'static>(
         .response
 }
 
-fn choose<P: Param>(view: &View, param: &P, value: P::Plain) {
+pub fn choose<P: Param>(view: &View, param: &P, value: P::Plain) {
     view.setter.begin_set_parameter(param);
     view.setter.set_parameter(param, value);
     view.setter.end_set_parameter(param);

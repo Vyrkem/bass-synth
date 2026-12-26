@@ -13,10 +13,11 @@ use nih_plug_egui::egui::{self, Align2, Color32, FontId, Rect, Sense, Ui, pos2, 
 use nih_plug_egui::create_egui_editor;
 
 use crate::modulation::{Destination, SLOT_COUNT, SOURCE_COUNT, Slot, Source};
-use crate::params::{EDITOR_SIZE, OscParams, SlotParams, SynthParams, SynthStatus};
+use crate::neck::Sound;
+use crate::params::{EDITOR_SIZE, OscParams, PartParams, SlotParams, SynthParams, SynthStatus};
 use crate::dsp::Tracking;
 use crate::presets::PRESETS;
-use crate::user_presets::Library;
+use crate::user_presets::{Library, Values};
 use widgets::{amount_bar, choice_row, combo, knob, source_chip, toggle};
 
 pub const BACKGROUND: Color32 = Color32::from_rgb(18, 20, 24);
@@ -179,7 +180,7 @@ fn draw(ui: &mut Ui, view: &View, memory: &mut EditorMemory, note: i32, level: f
         Tab::Fx => draw_fx_tab(ui, rows[1], view),
         Tab::Matrix => draw_matrix_tab(ui, rows[1], view),
         Tab::Midi => draw_midi_tab(ui, rows[1], view),
-        Tab::Global => draw_global_tab(ui, rows[1], view),
+        Tab::Global => draw_global_tab(ui, rows[1], view, memory),
     }
     // On every tab, so that sources can be dragged onto any knob.
     draw_sources(ui, rows[2], view, memory);
@@ -225,7 +226,7 @@ fn draw_matrix_tab(ui: &mut Ui, rect: Rect, view: &View) {
     });
 }
 
-fn draw_global_tab(ui: &mut Ui, rect: Rect, view: &View) {
+fn draw_global_tab(ui: &mut Ui, rect: Rect, view: &View, memory: &mut EditorMemory) {
     let p = view.params;
     let row = split_columns(rect, &[478.0, 478.0]);
     panel(ui, row[1], "BASS", NEUTRAL, |ui| {
@@ -233,6 +234,8 @@ fn draw_global_tab(ui: &mut Ui, rect: Rect, view: &View) {
         choice_row(ui, view, &p.strings, 240.0, NEUTRAL);
         let help = "Strings of your bass. With 4, nothing below a drop D is taken for a note.";
         ui.label(egui::RichText::new(help).size(12.0).color(DIM));
+        ui.add_space(8.0);
+        draw_neck(ui, row[1].width() - 14.0, view, memory);
     });
     panel(ui, row[0], "TRACKING", NEUTRAL, |ui| {
         ui.add_space(6.0);
@@ -255,8 +258,90 @@ fn draw_global_tab(ui: &mut Ui, rect: Rect, view: &View) {
     });
 }
 
+/// The split of the neck, and the sound of each part.
+fn draw_neck(ui: &mut Ui, width: f32, view: &View, memory: &mut EditorMemory) {
+    let neck = &view.params.neck;
+    let split = neck.split.value();
+    toggle(ui, view, &neck.split, "Split");
+    let help = "Gives each part of the neck its own sound. The pitch decides, not the string.";
+    ui.label(egui::RichText::new(help).size(12.0).color(DIM));
+    displays::neck(ui, vec2(width, 50.0), view, split, OSC_A, OSC_B);
+    if !split {
+        return;
+    }
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        part_sound(ui, view, memory, "LOW", OSC_A, &neck.parts[0]);
+        ui.add_space(12.0);
+        knob(ui, view, &neck.split_note, "Split at", NEUTRAL, Destination::None)
+            .on_hover_text("First note of the high part");
+        ui.add_space(12.0);
+        part_sound(ui, view, memory, "HIGH", OSC_B, &neck.parts[1]);
+    });
+}
+
+/// Menu with the current sound, the dry bass, and every preset.
+fn part_sound(
+    ui: &mut Ui,
+    view: &View,
+    memory: &mut EditorMemory,
+    title: &str,
+    color: Color32,
+    part: &PartParams,
+) {
+    let sound = part.sound.value();
+    let patch = part.saved.read().map(|saved| saved.0.clone()).unwrap_or_default();
+    let is_patch = |name: &str| sound == Sound::Patch && patch == name;
+    let selected = match sound {
+        Sound::Patch => patch.as_str(),
+        _ => Sound::variants()[sound.to_index()],
+    };
+    ui.vertical(|ui| {
+        ui.label(egui::RichText::new(title).size(12.0).color(color));
+        let list = egui::ComboBox::from_id_salt(title)
+            .selected_text(selected)
+            .width(160.0)
+            .height(440.0)
+            .truncate()
+            .show_ui(ui, |ui| {
+                for choice in [Sound::Current, Sound::Dry] {
+                    let name = Sound::variants()[choice.to_index()];
+                    if ui.selectable_label(sound == choice, name).clicked() {
+                        widgets::choose(view, &part.sound, choice);
+                    }
+                }
+                ui.separator();
+                for preset in &PRESETS {
+                    if ui.selectable_label(is_patch(preset.name), preset.name).clicked() {
+                        let saved = (preset.name.to_string(), Values::new());
+                        view.params.set_part_patch(view.setter, part, saved);
+                    }
+                }
+                if !memory.library.names().is_empty() {
+                    ui.separator();
+                    ui.label(egui::RichText::new("MY PRESETS").size(11.0).color(DIM));
+                }
+                for name in memory.library.names() {
+                    if ui.selectable_label(is_patch(name), name).clicked() {
+                        match memory.library.load(name) {
+                            Ok(values) => {
+                                let saved = (name.clone(), values);
+                                view.params.set_part_patch(view.setter, part, saved);
+                            }
+                            Err(error) => memory.saving = Some(Saving::new(name.clone(), error)),
+                        }
+                    }
+                }
+            });
+        if list.response.clicked() {
+            memory.library.refresh();
+        }
+    });
+}
+
 fn draw_midi_tab(ui: &mut Ui, rect: Rect, view: &View) {
     let m = &view.params.midi;
+    let neck = &view.params.neck;
     let row = split_columns(rect, &[398.0, 558.0]);
     panel(ui, row[0], "OUTPUT", NEUTRAL, |ui| {
         ui.add_space(6.0);
@@ -268,17 +353,17 @@ fn draw_midi_tab(ui: &mut Ui, rect: Rect, view: &View) {
     panel(ui, row[1], "NECK", NEUTRAL, |ui| {
         ui.add_space(6.0);
         let help = "Sends the low and high notes to two channels. The pitch decides, not the string.";
-        option(ui, view, &m.split, "Split", help);
-        displays::neck(ui, vec2(row[1].width() - 14.0, 62.0), view, OSC_A, OSC_B);
+        option(ui, view, &neck.split, "Split", help);
+        displays::neck(ui, vec2(row[1].width() - 14.0, 62.0), view, m.on.value(), OSC_A, OSC_B);
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            let split = m.split.value();
+            let split = neck.split.value();
             zone(ui, view, if split { "LOW" } else { "ALL NOTES" }, OSC_A, &m.channel, &m.octave);
             if split {
                 ui.add_space(24.0);
                 ui.vertical(|ui| {
                     ui.add_space(20.0);
-                    knob(ui, view, &m.split_note, "Split at", NEUTRAL, Destination::None)
+                    knob(ui, view, &neck.split_note, "Split at", NEUTRAL, Destination::None)
                         .on_hover_text("First note of the high part");
                 });
                 ui.add_space(24.0);

@@ -29,6 +29,22 @@ const NEW_NOTE_SEMITONES: f32 = 0.6;
 /// The strength of a note is its highest level within this delay.
 const VELOCITY_S: f32 = 0.04;
 
+/// Notes played by a synth, in MIDI notes, both ends included.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct NoteRange {
+    pub first: i32,
+    pub last: i32,
+}
+
+impl NoteRange {
+    pub const ALL: Self = Self { first: i32::MIN, last: i32::MAX };
+    pub const NONE: Self = Self { first: 1, last: 0 };
+
+    fn contains(self, note: i32) -> bool {
+        (self.first..=self.last).contains(&note)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct OscSettings {
     pub shape: Shape,
@@ -259,11 +275,20 @@ pub struct BassSynth {
 
     gate_open: bool,
     gate_gain: f32,
-    /// Pitch being played, in MIDI notes. `None` until the first note.
+    range: NoteRange,
+    /// Pitch heard, in MIDI notes, in the range or not. `None` until the first
+    /// note.
+    heard_pitch: Option<f32>,
+    /// Note it started on: a slide does not leave the range.
+    started: i32,
+    /// Pitch played by the synth: the last one heard in the range.
     target_pitch: Option<f32>,
     /// The same after glide.
     pitch: f32,
+    /// A note is heard.
     tracking: bool,
+    /// It is in the range.
+    sounding: bool,
     new_note: bool,
     /// The held note was played again on this very sample.
     repeated: bool,
@@ -302,9 +327,13 @@ impl BassSynth {
             note_age: 0.0,
             gate_open: false,
             gate_gain: 0.0,
+            range: NoteRange::ALL,
+            heard_pitch: None,
+            started: 0,
             target_pitch: None,
             pitch: 0.0,
             tracking: false,
+            sounding: false,
             new_note: false,
             repeated: false,
             skip_glide: true,
@@ -344,8 +373,10 @@ impl BassSynth {
         self.volume = 0.0;
         self.gate_open = false;
         self.gate_gain = 0.0;
+        self.heard_pitch = None;
         self.target_pitch = None;
         self.tracking = false;
+        self.sounding = false;
         self.new_note = false;
         self.skip_glide = true;
         self.env = 0.0;
@@ -353,9 +384,19 @@ impl BassSynth {
         self.control_count = 0;
     }
 
-    /// Pitch being played in MIDI notes, or `None` when silent.
+    /// Notes left out are heard, but not played.
+    pub fn set_range(&mut self, range: NoteRange) {
+        self.range = range;
+    }
+
+    /// Note on which the one being heard started, slides aside.
+    pub fn note_started(&self) -> Option<i32> {
+        self.tracking.then_some(self.started)
+    }
+
+    /// Pitch heard in MIDI notes, or `None` when silent.
     pub fn playing_note(&self) -> Option<f32> {
-        self.target_pitch.filter(|_| self.tracking)
+        self.heard_pitch.filter(|_| self.tracking)
     }
 
     /// True on the sample where the held note is found to be played again.
@@ -408,17 +449,25 @@ impl BassSynth {
                 target = target.round();
             }
             let jumped = self
-                .target_pitch
+                .heard_pitch
                 .is_none_or(|old| (target - old).abs() > NEW_NOTE_SEMITONES);
-            if !self.tracking || jumped {
-                self.new_note = true;
-                self.skip_glide |= self.gate_gain < 0.01;
+            let starts = !self.tracking || jumped;
+            if starts {
+                self.started = target.round() as i32;
             }
-            self.target_pitch = Some(target);
+            self.heard_pitch = Some(target);
+            if self.range.contains(self.started) {
+                if starts {
+                    self.new_note = true;
+                    self.skip_glide |= self.gate_gain < 0.01;
+                }
+                self.target_pitch = Some(target);
+            }
         }
         self.tracking = tracked.is_some();
+        self.sounding = self.tracking && self.range.contains(self.started);
         self.repeated = self.tracker.take_repeated() && self.tracking;
-        self.new_note |= self.repeated;
+        self.new_note |= self.repeated && self.sounding;
 
         if self.control_count == 0 {
             self.update_controls(s);
@@ -426,7 +475,7 @@ impl BassSynth {
         self.control_count = (self.control_count + 1) % CONTROL_INTERVAL;
 
         // Stay silent until the pitch is known rather than play a wrong note.
-        let (gate_target, gate_time) = if self.tracking {
+        let (gate_target, gate_time) = if self.sounding {
             (1.0, GATE_ATTACK_S)
         } else {
             (0.0, GATE_RELEASE_S)
@@ -496,7 +545,7 @@ impl BassSynth {
         self.sources[Source::Lfo2 as usize] = self.lfos[1].process(s.lfos[1].shape, rate_2, dt);
         self.sources[Source::Note as usize] = ((self.pitch - 38.0) / 24.0).clamp(-1.0, 1.0);
 
-        self.sources[Source::Adsr as usize] = self.adsr.process(&s.adsr, self.tracking, dt);
+        self.sources[Source::Adsr as usize] = self.adsr.process(&s.adsr, self.sounding, dt);
     }
 
     /// Computes every modulated setting of the voice.

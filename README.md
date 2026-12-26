@@ -57,6 +57,19 @@ slowest.
 - **Presets**: **Save** keeps yours as JSON files, on Linux in
   `~/.local/share/bass-synth/presets/`.
 
+### Two sounds on one neck
+
+In the GLOBAL tab, **Split** cuts the neck in two parts. Each one plays the
+current sound, a preset, or the dry bass:
+
+- synth on the low notes and dry bass on the high ones, or the reverse;
+- two presets, for example a sub below and a lead above.
+
+To use a sound of your own, save it as a preset first. The project keeps a copy:
+choose the preset again if you change it. One note plays at a time, so the two
+parts take turns. The attack of each note is always heard dry when a part is
+dry, since the note is not known yet.
+
 The second output, **Dry**, carries the untouched bass.
 
 ## MIDI
@@ -65,7 +78,7 @@ In the MIDI tab, turn on **MIDI out** and route the notes of the plugin to
 another instrument. In Bitwig, add a Note Receiver before that instrument and
 choose the bass track as its source.
 
-- **Split** sends the low and high notes to two channels, each with its octave,
+- **Split**, the same as in the GLOBAL tab, sends the low and high notes to two channels, each with its octave,
   to play two instruments. The note decides, not the string: the same note
   played on two strings goes to the same channel.
 - **Bends** sends slides as pitch bend. Set the other instrument to the same
@@ -74,7 +87,7 @@ choose the bass track as its source.
 
 ## Code
 
-The engine (`dsp`, `synth`, `modulation`, `effects`, `midi`, `presets`) does not
+The engine (`dsp`, `synth`, `neck`, `modulation`, `effects`, `midi`, `presets`) does not
 depend on the plugin framework, [nih-plug](https://github.com/robbert-vdh/nih-plug).
 It neither allocates nor locks on the audio thread.
 
@@ -86,6 +99,7 @@ It neither allocates nor locks on the audio thread.
 | The order of the sound chain | `voice` in `src/synth.rs` |
 | Effects, one file each | `src/effects/` |
 | LFOs, ADSR, modulation destinations | `src/modulation.rs` |
+| The sound of each part of the neck | `src/neck.rs` |
 | Notes sent as MIDI | `src/midi.rs` |
 | Factory presets | `src/presets.rs` |
 | Knobs: range, default value, name | `src/params.rs` |

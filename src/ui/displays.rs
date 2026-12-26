@@ -133,11 +133,10 @@ pub fn reverb(ui: &mut Ui, size: Vec2, reverb: &ReverbParams, color: Color32) {
 }
 
 /// The notes of the neck, colored by the part they belong to. The bright one
-/// is being played.
-pub fn neck(ui: &mut Ui, size: Vec2, view: &View, low: Color32, high: Color32) {
+/// is being played, the others are faint unless `lit`.
+pub fn neck(ui: &mut Ui, size: Vec2, view: &View, lit: bool, low: Color32, high: Color32) {
     let (rect, _) = screen(ui, size, Sense::hover());
-    let m = &view.params.midi;
-    let split = m.split.value().then(|| m.split_note.value());
+    let split = view.params.neck.split_at();
     let open = view.params.strings.value().open_notes();
     const FRETS: i32 = 24;
     let notes = open[0]..=open[open.len() - 1] + FRETS;
@@ -148,7 +147,7 @@ pub fn neck(ui: &mut Ui, size: Vec2, view: &View, low: Color32, high: Color32) {
             Vec2::new(width, rect.height() - 14.0),
         );
         let color = if split.is_some_and(|from| note >= from) { high } else { low };
-        let opacity = match (view.note == Some(note), m.on.value()) {
+        let opacity = match (view.note == Some(note), lit) {
             (true, _) => 1.0,
             (false, true) => 0.4,
             (false, false) => 0.15,
