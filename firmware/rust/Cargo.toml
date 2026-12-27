@@ -1,0 +1,20 @@
+[package]
+name = "bass-ffi"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+
+# Apart from the plugin: it only builds for the microcontroller.
+[workspace]
+
+[lib]
+name = "bass"
+crate-type = ["staticlib"]
+
+[dependencies]
+bass-engine = { path = "../../engine", default-features = false }
+
+[profile.release]
+panic = "abort"
+lto = true
+codegen-units = 1
