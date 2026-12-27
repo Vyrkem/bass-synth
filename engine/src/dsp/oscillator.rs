@@ -1,6 +1,9 @@
 //! Anti-aliased oscillator with unison.
 
-use std::f32::consts::TAU;
+#[cfg(not(any(test, feature = "std")))]
+use num_traits::Float;
+
+use core::f32::consts::TAU;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Shape {
@@ -42,7 +45,7 @@ impl UnisonOscillator {
     pub fn new() -> Self {
         Self {
             // Golden-ratio phases: the copies never start all in phase.
-            phases: std::array::from_fn(|i| (i as f32 * 0.618_034).fract()),
+            phases: core::array::from_fn(|i| (i as f32 * 0.618_034).fract()),
             increments: [0.0; MAX_UNISON],
             pans: [[1.0; 2]; MAX_UNISON],
             voices: 1,

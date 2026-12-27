@@ -1,6 +1,9 @@
 //! State-variable filter.
 
-use std::f32::consts::PI;
+#[cfg(not(any(test, feature = "std")))]
+use num_traits::Float;
+
+use core::f32::consts::PI;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FilterMode {

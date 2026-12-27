@@ -90,18 +90,24 @@ choose the bass track as its source.
 The engine (`dsp`, `synth`, `neck`, `modulation`, `effects`, `midi`, `presets`,
 `scale`) does not depend on the plugin framework, [nih-plug](https://github.com/robbert-vdh/nih-plug).
 It neither allocates nor locks on the audio thread.
+It is a crate of its own, `engine/`, which also builds without `std` for
+microcontrollers:
+
+```sh
+cargo build --release -p bass-engine --no-default-features --target thumbv7em-none-eabihf
+```
 
 | To change | Look at |
 |---|---|
-| When a note starts, ends or repeats | `src/dsp/tracker/mod.rs`, constants at the top |
-| How the pitch is measured (YIN) | `src/dsp/tracker/yin.rs` |
-| Waveforms, filter, envelope follower | `src/dsp/` |
-| The order of the sound chain | `voice` in `src/synth.rs` |
-| Effects, one file each | `src/effects/` |
-| LFOs, ADSR, modulation destinations | `src/modulation.rs` |
-| The sound of each part of the neck | `src/neck.rs` |
-| Notes sent as MIDI | `src/midi.rs` |
-| Factory presets | `src/presets.rs` |
+| When a note starts, ends or repeats | `engine/src/dsp/tracker/mod.rs`, constants at the top |
+| How the pitch is measured (YIN) | `engine/src/dsp/tracker/yin.rs` |
+| Waveforms, filter, envelope follower | `engine/src/dsp/` |
+| The order of the sound chain | `voice` in `engine/src/synth.rs` |
+| Effects, one file each | `engine/src/effects/` |
+| LFOs, ADSR, modulation destinations | `engine/src/modulation.rs` |
+| The sound of each part of the neck | `engine/src/neck.rs` |
+| Notes sent as MIDI | `engine/src/midi.rs` |
+| Factory presets | `engine/src/presets.rs` |
 | Knobs: range, default value, name | `src/params.rs` |
 | The window | `src/ui/` |
 
@@ -109,7 +115,9 @@ The tests play synthetic strings through the whole synth: run them after every
 change to the tracker.
 
 ```sh
-cargo test --release --lib
+cargo test --release --workspace
+# The same maths as on a microcontroller:
+cargo test --release -p bass-engine --no-default-features --test embedded
 ```
 
 ## License

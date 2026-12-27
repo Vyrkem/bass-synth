@@ -8,6 +8,10 @@
 //! The constants below are the settings to experiment with. The tests in
 //! `synth/tests.rs` tell what a change breaks.
 
+use alloc::{vec, vec::Vec};
+#[cfg(not(any(test, feature = "std")))]
+use num_traits::Float;
+
 mod yin;
 
 use super::filter::{FilterMode, Svf, SvfCoeffs};
@@ -386,7 +390,7 @@ impl PitchTracker {
 
     /// True once each time the held note is played again.
     pub fn take_repeated(&mut self) -> bool {
-        std::mem::take(&mut self.repeated)
+        core::mem::take(&mut self.repeated)
     }
 
     /// Tracks the level of the analyzed signal, to tell attacks from tails.

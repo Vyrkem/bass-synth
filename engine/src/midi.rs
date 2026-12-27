@@ -1,5 +1,8 @@
 //! Converts the tracked bass into note events. Independent from nih-plug.
 
+#[cfg(not(any(test, feature = "std")))]
+use num_traits::Float;
+
 /// A pitch must hold this long before it becomes a note: a wrong MIDI note is
 /// far more noticeable than a short glitch of the internal synth.
 const STABLE_S: f32 = 0.008;

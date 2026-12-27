@@ -1,7 +1,11 @@
 //! Reverb: eight delay lines feeding each other (feedback delay network),
 //! behind short all-pass filters that blur the attacks.
 
-use std::f32::consts::FRAC_1_SQRT_2;
+use alloc::{vec, vec::Vec};
+#[cfg(not(any(test, feature = "std")))]
+use num_traits::Float;
+
+use core::f32::consts::FRAC_1_SQRT_2;
 
 use crate::dsp::{FilterMode, Svf, SvfCoeffs, one_pole_coeff_hz};
 
@@ -121,7 +125,7 @@ impl Reverb {
             self.running = true;
         }
 
-        let fed: [f32; 2] = std::array::from_fn(|ch| {
+        let fed: [f32; 2] = core::array::from_fn(|ch| {
             let x = self.low_cut[ch].process(input[ch], &self.low_cut_coeffs, FilterMode::Highpass);
             self.diffusers[ch].iter_mut().fold(x, |x, diffuser| diffuser.allpass(x))
         });
@@ -141,6 +145,6 @@ impl Reverb {
         for i in 0..LINES {
             self.lines[i].write(fed[i % 2] + kept[i] - shared);
         }
-        std::array::from_fn(|ch| input[ch] * (1.0 - 0.5 * mix) + mix * self.level * wet[ch])
+        core::array::from_fn(|ch| input[ch] * (1.0 - 0.5 * mix) + mix * self.level * wet[ch])
     }
 }

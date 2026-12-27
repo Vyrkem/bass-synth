@@ -35,12 +35,12 @@ fn plot(ui: &Ui, rect: Rect, stroke: Stroke, f: impl Fn(f32) -> f32) {
 pub fn oscillator(ui: &mut Ui, size: Vec2, view: &View, osc: &OscParams, is_a: bool, color: Color32) {
     let (rect, _) = screen(ui, size, Sense::hover());
     let p = view.params;
-    let shape = osc.shape.value();
+    let shape = osc.shape.value().0;
     let note = |o: &OscParams| (12 * o.octave.value() + o.semitones.value()) as f32;
 
     let fm = if is_a { view.live(&p.fm, Destination::Fm) } else { 0.0 };
     let ratio = ((note(&p.osc_b) - note(&p.osc_a)) / 12.0).exp2();
-    let modulator = p.osc_b.shape.value();
+    let modulator = p.osc_b.shape.value().0;
     let wave = |x: f32, offset: f32| {
         let t = 2.0 * x;
         let modulated = t + offset + fm * fm * modulator.value((t * ratio).fract(), 0.0);
@@ -76,7 +76,7 @@ pub fn distortion(ui: &mut Ui, size: Vec2, view: &View, color: Color32) {
     ui.painter().hline(rect.x_range(), rect.center().y, Stroke::new(1.0_f32, LINE));
     ui.painter().vline(rect.center().x, rect.y_range(), Stroke::new(1.0_f32, LINE));
     let curve = |amount: f32, stroke: Stroke| {
-        let mode = d.mode.value();
+        let mode = d.mode.value().0;
         plot(ui, rect, stroke, |x| mode.shape(2.0 * x - 1.0, amount));
     };
     let high = view.live(&d.high, Destination::DistortionHigh);
@@ -137,7 +137,7 @@ pub fn reverb(ui: &mut Ui, size: Vec2, reverb: &ReverbParams, color: Color32) {
 pub fn neck(ui: &mut Ui, size: Vec2, view: &View, lit: bool, low: Color32, high: Color32) {
     let (rect, _) = screen(ui, size, Sense::hover());
     let split = view.params.neck.split_at();
-    let open = view.params.strings.value().open_notes();
+    let open = view.params.strings.value().0.open_notes();
     const FRETS: i32 = 24;
     let notes = open[0]..=open[open.len() - 1] + FRETS;
     let width = rect.width() / notes.clone().count() as f32;
@@ -283,7 +283,7 @@ pub fn filter(ui: &mut Ui, size: Vec2, view: &View, color: Color32) {
         plot(ui, rect, stroke, |x| {
             let ratio = LOW_HZ * (x * OCTAVES).exp2() / cutoff;
             // From -36 dB at the bottom to +24 dB at the top.
-            (response_db(p.filter_mode.value(), ratio, q) + 6.0) / 30.0
+            (response_db(p.filter_mode.value().0, ratio, q) + 6.0) / 30.0
         });
     };
     let playing = view.playing;

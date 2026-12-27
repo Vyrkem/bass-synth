@@ -1,5 +1,8 @@
 //! Musical scales, to snap the played notes to.
 
+#[cfg(not(any(test, feature = "std")))]
+use num_traits::Float;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Scale {
     Chromatic,

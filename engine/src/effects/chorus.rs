@@ -1,6 +1,10 @@
 //! Stereo chorus.
 
-use std::f32::consts::{FRAC_1_SQRT_2, TAU};
+use alloc::{vec, vec::Vec};
+#[cfg(not(any(test, feature = "std")))]
+use num_traits::Float;
+
+use core::f32::consts::{FRAC_1_SQRT_2, TAU};
 
 use crate::dsp::{FilterMode, Svf, SvfCoeffs};
 
@@ -65,7 +69,7 @@ impl Chorus {
 
         self.phase = (self.phase + s.rate_hz / self.sample_rate).fract();
         let mask = self.lines[0].len() - 1;
-        let out = std::array::from_fn(|ch| {
+        let out = core::array::from_fn(|ch| {
             let line = &mut self.lines[ch];
             line[self.write_pos] =
                 self.low_cut[ch].process(input[ch], &self.low_cut_coeffs, FilterMode::Highpass);

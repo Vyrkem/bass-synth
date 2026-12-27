@@ -1,6 +1,9 @@
 //! Effects that change the grain: bit crusher and phaser.
 
-use std::f32::consts::{PI, TAU};
+#[cfg(not(any(test, feature = "std")))]
+use num_traits::Float;
+
+use core::f32::consts::{PI, TAU};
 
 use crate::dsp::{FilterMode, Svf, SvfCoeffs};
 
@@ -42,7 +45,7 @@ impl Crusher {
             let steps = (s.bits - 1.0).exp2();
             self.held = input.map(|x| (x * steps).round() / steps);
         }
-        std::array::from_fn(|ch| input[ch] + s.mix * (self.held[ch] - input[ch]))
+        core::array::from_fn(|ch| input[ch] + s.mix * (self.held[ch] - input[ch]))
     }
 }
 
@@ -95,7 +98,7 @@ impl Phaser {
             return input;
         }
         self.phase = (self.phase + s.rate_hz / self.sample_rate).fract();
-        std::array::from_fn(|ch| {
+        core::array::from_fn(|ch| {
             // A quarter cycle apart between left and right.
             let sweep = 0.5 + 0.5 * (TAU * (self.phase + 0.25 * ch as f32)).sin();
             let hz = SWEEP_LOW_HZ * (SWEEP_OCTAVES * sweep).exp2();

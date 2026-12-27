@@ -1,5 +1,8 @@
 //! DSP building blocks. Nothing here allocates outside of the constructors.
 
+#[cfg(not(any(test, feature = "std")))]
+use num_traits::Float;
+
 mod envelope;
 mod filter;
 mod oscillator;
@@ -17,5 +20,5 @@ pub fn one_pole_coeff(time_s: f32, sample_rate: f32) -> f32 {
 
 /// The same for a cutoff frequency.
 pub fn one_pole_coeff_hz(cutoff_hz: f32, sample_rate: f32) -> f32 {
-    one_pole_coeff(1.0 / (std::f32::consts::TAU * cutoff_hz), sample_rate)
+    one_pole_coeff(1.0 / (core::f32::consts::TAU * cutoff_hz), sample_rate)
 }

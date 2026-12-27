@@ -1,10 +1,7 @@
 //! Plays synthetic strings through the whole synth, tracker included.
 
-use nih_plug::prelude::Enum;
-
 use super::*;
 use crate::midi::{Event, MidiConverter, MidiSettings, Zone};
-use crate::modulation::DESTINATION_COUNT;
 
 const SR: f32 = 48_000.0;
 const TARGET_DB: f32 = -17.0;
@@ -101,8 +98,7 @@ fn follows_a_note_change_without_passing_through_silence() {
 #[test]
 fn survives_every_modulation_at_full_depth() {
     for source in [Source::Envelope, Source::Lfo1, Source::Lfo2, Source::Note, Source::Adsr] {
-        for index in 1..DESTINATION_COUNT {
-            let destination = Destination::from_index(index);
+        for &destination in &Destination::ALL[1..] {
             for amount in [-1.0, 1.0] {
                 let mut settings = Settings::DEFAULT;
                 settings.osc_b.level = 1.0;
@@ -151,8 +147,7 @@ fn every_destination_changes_the_sound() {
         pluck(55.0, 0.5, SR).into_iter().map(|x| synth.process(x, &settings)[0]).collect::<Vec<_>>()
     };
     let reference = render(Slot::EMPTY);
-    for index in 1..DESTINATION_COUNT {
-        let destination = Destination::from_index(index);
+    for &destination in &Destination::ALL[1..] {
         let changed = render(Slot::new(Source::Envelope, destination, 0.5));
         let difference: f32 = reference.iter().zip(&changed).map(|(a, b)| (a - b).abs()).sum();
         assert!(difference > 1.0, "{destination:?} has no effect");

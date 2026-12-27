@@ -25,12 +25,28 @@ pub const EDITOR_SIZE: (u32, u32) = (980, 492);
 
 // ─── Enums ─────────────────────────────────────────────────────────────────
 
+/// An enum used as a parameter. Rust does not let us implement `Enum`, from
+/// nih-plug, on a type of the engine: only on a type of our own.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Choice<T>(pub T);
+
+pub type ChoiceParam<T> = EnumParam<Choice<T>>;
+
+impl<T> Choice<T>
+where
+    Self: Enum,
+{
+    pub fn name(self) -> &'static str {
+        Self::variants()[self.to_index()]
+    }
+}
+
 /// Makes engine enums usable as parameters, without nih-plug in the engine.
 /// The ids are saved in projects, and the positions in the presets of the
 /// player: never change them, and add new variants at the end.
 macro_rules! param_enum {
     ($type:ident { $($variant:ident = $id:literal, $name:literal;)* }) => {
-        impl Enum for $type {
+        impl Enum for Choice<$type> {
             fn variants() -> &'static [&'static str] {
                 &[$($name),*]
             }
@@ -38,11 +54,11 @@ macro_rules! param_enum {
                 Some(&[$($id),*])
             }
             fn to_index(self) -> usize {
-                self as usize
+                self.0 as usize
             }
             fn from_index(index: usize) -> Self {
                 const ALL: &[$type] = &[$($type::$variant),*];
-                ALL.get(index).copied().unwrap_or(ALL[0])
+                Choice(ALL.get(index).copied().unwrap_or(ALL[0]))
             }
         }
     };
@@ -329,7 +345,7 @@ impl Reading<'_> {
 #[derive(Params)]
 pub struct OscParams {
     #[id = "shape"]
-    pub shape: EnumParam<Shape>,
+    pub shape: ChoiceParam<Shape>,
     #[id = "octave"]
     pub octave: IntParam,
     #[id = "semi"]
@@ -350,7 +366,7 @@ impl OscParams {
     fn new(osc: &str, d: &OscSettings) -> Self {
         let name = |param: &str| format!("{osc} {param}");
         Self {
-            shape: EnumParam::new(name("Shape"), d.shape),
+            shape: EnumParam::new(name("Shape"), Choice(d.shape)),
             octave: IntParam::new(name("Octave"), d.octave, IntRange::Linear { min: -2, max: 3 }),
             semitones: IntParam::new(
                 name("Semitones"),
@@ -371,7 +387,7 @@ impl OscParams {
 
     fn next(&self, from: &Reading) -> OscSettings {
         OscSettings {
-            shape: from.get(&self.shape),
+            shape: from.get(&self.shape).0,
             octave: from.get(&self.octave),
             semitones: from.get(&self.semitones),
             fine_cents: from.smooth(&self.fine),
@@ -393,7 +409,7 @@ impl OscParams {
             width,
             level,
         } = osc;
-        set(setter, &self.shape, shape);
+        set(setter, &self.shape, Choice(shape));
         set(setter, &self.octave, octave);
         set(setter, &self.semitones, semitones);
         set(setter, &self.fine, fine_cents);
@@ -452,11 +468,11 @@ impl AdsrParams {
 #[derive(Params)]
 pub struct LfoParams {
     #[id = "lshape"]
-    pub shape: EnumParam<LfoShape>,
+    pub shape: ChoiceParam<LfoShape>,
     #[id = "lrate"]
     pub rate: FloatParam,
     #[id = "lsync"]
-    pub sync: EnumParam<Sync>,
+    pub sync: ChoiceParam<Sync>,
     #[id = "lretrg"]
     pub retrigger: BoolParam,
 }
@@ -466,7 +482,7 @@ impl LfoParams {
         let name = |param: &str| format!("LFO {number} {param}");
         let factor = FloatRange::skew_factor(-2.0);
         Self {
-            shape: EnumParam::new(name("Shape"), d.shape),
+            shape: EnumParam::new(name("Shape"), Choice(d.shape)),
             rate: FloatParam::new(
                 name("Rate"),
                 d.rate_hz,
@@ -475,24 +491,24 @@ impl LfoParams {
             .with_smoother(SmoothingStyle::Logarithmic(20.0))
             .with_unit(" Hz")
             .with_value_to_string(formatters::v2s_f32_rounded(2)),
-            sync: EnumParam::new(name("Sync"), Sync::Free),
+            sync: EnumParam::new(name("Sync"), Choice(Sync::Free)),
             retrigger: BoolParam::new(name("Retrigger"), d.retrigger),
         }
     }
 
     fn next(&self, from: &Reading, tempo: f32) -> LfoSettings {
         LfoSettings {
-            shape: from.get(&self.shape),
-            rate_hz: from.get(&self.sync).rate_hz(from.smooth(&self.rate), tempo),
+            shape: from.get(&self.shape).0,
+            rate_hz: from.get(&self.sync).0.rate_hz(from.smooth(&self.rate), tempo),
             retrigger: from.get(&self.retrigger),
         }
     }
 
     fn load(&self, setter: &ParamSetter, lfo: LfoSettings) {
         let LfoSettings { shape, rate_hz, retrigger } = lfo;
-        set(setter, &self.shape, shape);
+        set(setter, &self.shape, Choice(shape));
         set(setter, &self.rate, rate_hz);
-        set(setter, &self.sync, Sync::Free);
+        set(setter, &self.sync, Choice(Sync::Free));
         set(setter, &self.retrigger, retrigger);
     }
 }
@@ -500,9 +516,9 @@ impl LfoParams {
 #[derive(Params)]
 pub struct SlotParams {
     #[id = "msrc"]
-    pub source: EnumParam<Source>,
+    pub source: ChoiceParam<Source>,
     #[id = "mdst"]
-    pub destination: EnumParam<Destination>,
+    pub destination: ChoiceParam<Destination>,
     #[id = "mamt"]
     pub amount: FloatParam,
 }
@@ -511,8 +527,8 @@ impl SlotParams {
     fn new(number: usize, d: &Slot) -> Self {
         let name = |param: &str| format!("Mod {number} {param}");
         Self {
-            source: EnumParam::new(name("Source"), d.source),
-            destination: EnumParam::new(name("Destination"), d.destination),
+            source: EnumParam::new(name("Source"), Choice(d.source)),
+            destination: EnumParam::new(name("Destination"), Choice(d.destination)),
             amount: FloatParam::new(
                 name("Amount"),
                 d.amount,
@@ -533,16 +549,16 @@ impl SlotParams {
     /// Without smoothing.
     fn read(&self, from: &Reading) -> Slot {
         Slot {
-            source: from.get(&self.source),
-            destination: from.get(&self.destination),
+            source: from.get(&self.source).0,
+            destination: from.get(&self.destination).0,
             amount: from.get(&self.amount),
         }
     }
 
     pub fn load(&self, setter: &ParamSetter, slot: Slot) {
         let Slot { source, destination, amount } = slot;
-        set(setter, &self.source, source);
-        set(setter, &self.destination, destination);
+        set(setter, &self.source, Choice(source));
+        set(setter, &self.destination, Choice(destination));
         set(setter, &self.amount, amount);
     }
 }
@@ -552,7 +568,7 @@ pub struct DistortionParams {
     #[id = "diston"]
     pub on: BoolParam,
     #[id = "dmode"]
-    pub mode: EnumParam<DistortionMode>,
+    pub mode: ChoiceParam<DistortionMode>,
     #[id = "dmid"]
     pub mid: FloatParam,
     #[id = "dhigh"]
@@ -567,7 +583,7 @@ impl DistortionParams {
     fn new(d: &DistortionSettings) -> Self {
         Self {
             on: BoolParam::new("Distortion", d.on),
-            mode: EnumParam::new("Distortion mode", d.mode),
+            mode: EnumParam::new("Distortion mode", Choice(d.mode)),
             mid: percent("Distortion mid", d.mid),
             high: percent("Distortion high", d.high),
             // The ranges do not overlap: the mid band always exists.
@@ -579,7 +595,7 @@ impl DistortionParams {
     fn next(&self, from: &Reading) -> DistortionSettings {
         DistortionSettings {
             on: from.get(&self.on),
-            mode: from.get(&self.mode),
+            mode: from.get(&self.mode).0,
             mid: from.smooth(&self.mid),
             high: from.smooth(&self.high),
             low_split_hz: from.smooth(&self.low_split),
@@ -590,7 +606,7 @@ impl DistortionParams {
     fn load(&self, setter: &ParamSetter, distortion: DistortionSettings) {
         let DistortionSettings { on, mode, mid, high, low_split_hz, high_split_hz } = distortion;
         set(setter, &self.on, on);
-        set(setter, &self.mode, mode);
+        set(setter, &self.mode, Choice(mode));
         set(setter, &self.mid, mid);
         set(setter, &self.high, high);
         set(setter, &self.low_split, low_split_hz);
@@ -896,7 +912,7 @@ pub type SavedPatch = (String, Values);
 #[derive(Params)]
 pub struct PartParams {
     #[id = "psound"]
-    pub sound: EnumParam<Sound>,
+    pub sound: ChoiceParam<Sound>,
     /// Copied in the project, which keeps its sound if the preset changes.
     #[persist = "part-patch"]
     pub saved: RwLock<SavedPatch>,
@@ -908,7 +924,7 @@ pub struct PartParams {
 impl PartParams {
     fn new(name: &str) -> Self {
         Self {
-            sound: EnumParam::new(format!("{name} notes sound"), Sound::Current),
+            sound: EnumParam::new(format!("{name} notes sound"), Choice(Sound::Current)),
             saved: RwLock::new((PRESETS[0].name.to_string(), Values::new())),
             ready: RwLock::new(Patch::from(&PRESETS[0])),
             version: AtomicU32::new(0),
@@ -964,16 +980,6 @@ impl NeckParams {
     }
 }
 
-impl From<&Preset> for Patch {
-    fn from(preset: &Preset) -> Self {
-        Self {
-            settings: preset.settings,
-            synth_level: preset.synth_level,
-            lfo_beats: [None; 2],
-        }
-    }
-}
-
 // ─── All parameters ────────────────────────────────────────────────────────
 
 #[derive(Params)]
@@ -993,17 +999,17 @@ pub struct SynthParams {
     #[id = "repeat"]
     pub repeat: FloatParam,
     #[id = "track"]
-    pub tracking: EnumParam<Tracking>,
+    pub tracking: ChoiceParam<Tracking>,
     #[id = "string"]
-    pub strings: EnumParam<Strings>,
+    pub strings: ChoiceParam<Strings>,
     #[id = "glide"]
     pub glide: FloatParam,
     #[id = "snap"]
     pub snap: BoolParam,
     #[id = "scale"]
-    pub scale: EnumParam<Scale>,
+    pub scale: ChoiceParam<Scale>,
     #[id = "key"]
-    pub key: EnumParam<Key>,
+    pub key: ChoiceParam<Key>,
 
     // No prefix for A: keeps the ids of the single-oscillator version.
     #[nested(group = "Oscillator A")]
@@ -1024,7 +1030,7 @@ pub struct SynthParams {
     #[id = "drive"]
     pub drive: FloatParam,
     #[id = "fmode"]
-    pub filter_mode: EnumParam<FilterMode>,
+    pub filter_mode: ChoiceParam<FilterMode>,
     #[id = "cutoff"]
     pub cutoff: FloatParam,
     #[id = "reso"]
@@ -1077,12 +1083,12 @@ impl Default for SynthParams {
             sensitivity: decibels("Sensitivity", d.sensitivity, -12.0, 30.0),
             gate: decibels("Gate", d.gate, -60.0, -10.0),
             repeat: percent("Repeat sensitivity", d.repeat),
-            tracking: EnumParam::new("Tracking", d.tracking),
-            strings: EnumParam::new("Strings", d.strings),
+            tracking: EnumParam::new("Tracking", Choice(d.tracking)),
+            strings: EnumParam::new("Strings", Choice(d.strings)),
             glide: milliseconds("Glide", d.glide_s, 500.0),
             snap: BoolParam::new("Snap to semitone", d.snap),
-            scale: EnumParam::new("Scale", d.scale),
-            key: EnumParam::new("Key", Key::from_index(d.key as usize)),
+            scale: EnumParam::new("Scale", Choice(d.scale)),
+            key: EnumParam::new("Key", Choice::<Key>::from_index(d.key as usize)),
 
             osc_a: OscParams::new("A", &d.osc_a),
             osc_b: OscParams::new("B", &d.osc_b),
@@ -1097,7 +1103,7 @@ impl Default for SynthParams {
             noise: percent("Noise", d.noise),
 
             drive: percent("Drive", d.drive),
-            filter_mode: EnumParam::new("Filter mode", d.filter_mode),
+            filter_mode: EnumParam::new("Filter mode", Choice(d.filter_mode)),
             cutoff: hertz("Cutoff", d.cutoff_hz, 40.0, 12_000.0),
             resonance: percent("Resonance", d.resonance),
             env_amount: percent("Touch > filter", d.env_amount),
@@ -1182,7 +1188,7 @@ impl SynthParams {
         Patch {
             settings: self.read(&from, 120.0),
             synth_level: from.get(&self.synth_level),
-            lfo_beats: std::array::from_fn(|i| from.get(&self.lfos[i].sync).beats()),
+            lfo_beats: std::array::from_fn(|i| from.get(&self.lfos[i].sync).0.beats()),
         }
     }
 
@@ -1203,7 +1209,7 @@ impl SynthParams {
             *current = saved;
         }
         self.prepare_parts();
-        set(setter, &part.sound, Sound::Patch);
+        set(setter, &part.sound, Choice(Sound::Patch));
     }
 
     /// UI thread only.
@@ -1271,7 +1277,7 @@ impl SynthParams {
         set(setter, &self.sub_direct, sub_direct);
         set(setter, &self.noise, noise);
         set(setter, &self.drive, drive);
-        set(setter, &self.filter_mode, filter_mode);
+        set(setter, &self.filter_mode, Choice(filter_mode));
         set(setter, &self.cutoff, cutoff_hz);
         set(setter, &self.resonance, resonance);
         set(setter, &self.env_amount, env_amount);
@@ -1325,12 +1331,12 @@ impl SynthParams {
             sensitivity: from.smooth(&self.sensitivity),
             gate: from.smooth(&self.gate),
             repeat: from.get(&self.repeat),
-            tracking: from.get(&self.tracking),
-            strings: from.get(&self.strings),
+            tracking: from.get(&self.tracking).0,
+            strings: from.get(&self.strings).0,
             glide_s: from.get(&self.glide) / 1000.0,
             snap: from.get(&self.snap),
-            scale: from.get(&self.scale),
-            key: from.get(&self.key) as i32,
+            scale: from.get(&self.scale).0,
+            key: from.get(&self.key).0 as i32,
             osc_a: self.osc_a.next(from),
             osc_b: self.osc_b.next(from),
             fm: from.smooth(&self.fm),
@@ -1339,7 +1345,7 @@ impl SynthParams {
             sub_direct: from.get(&self.sub_direct),
             noise: from.smooth(&self.noise),
             drive: from.smooth(&self.drive),
-            filter_mode: from.get(&self.filter_mode),
+            filter_mode: from.get(&self.filter_mode).0,
             cutoff_hz: from.smooth(&self.cutoff),
             resonance: from.smooth(&self.resonance),
             env_amount: from.smooth(&self.env_amount),
@@ -1499,20 +1505,20 @@ mod tests {
                 assert_eq!(T::from_index(i).to_index(), i);
             }
         }
-        check::<Shape>();
-        check::<FilterMode>();
-        check::<Tracking>();
-        check::<Strings>();
-        check::<Scale>();
-        check::<Key>();
-        check::<Sound>();
-        check::<DistortionMode>();
-        check::<LfoShape>();
-        check::<Source>();
-        check::<Destination>();
-        check::<Sync>();
-        assert_eq!(Source::variants().len(), SOURCE_COUNT);
-        assert_eq!(Destination::variants().len(), DESTINATION_COUNT);
+        check::<Choice<Shape>>();
+        check::<Choice<FilterMode>>();
+        check::<Choice<Tracking>>();
+        check::<Choice<Strings>>();
+        check::<Choice<Scale>>();
+        check::<Choice<Key>>();
+        check::<Choice<Sound>>();
+        check::<Choice<DistortionMode>>();
+        check::<Choice<LfoShape>>();
+        check::<Choice<Source>>();
+        check::<Choice<Destination>>();
+        check::<Choice<Sync>>();
+        assert_eq!(Choice::<Source>::variants().len(), SOURCE_COUNT);
+        assert_eq!(Choice::<Destination>::variants().len(), DESTINATION_COUNT);
     }
 
     /// Projects saved with the first version must keep their settings.

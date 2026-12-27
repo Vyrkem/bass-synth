@@ -1,5 +1,8 @@
 //! Compressor: evens out the level of the notes.
 
+#[cfg(not(any(test, feature = "std")))]
+use num_traits::Float;
+
 use crate::dsp::one_pole_coeff;
 
 #[derive(Clone, Copy, Debug)]

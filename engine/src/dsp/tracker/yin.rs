@@ -2,6 +2,10 @@
 //! itself every period, so the signal is compared with delayed copies of
 //! itself, and the delay with the smallest difference is the period.
 
+use alloc::{vec, vec::Vec};
+#[cfg(not(any(test, feature = "std")))]
+use num_traits::Float;
+
 use super::same_note;
 
 /// Lowest note that can be asked for: below the low B of a 5-string (30.9 Hz).

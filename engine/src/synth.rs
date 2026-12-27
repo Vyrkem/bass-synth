@@ -2,6 +2,9 @@
 //! Independent from nih-plug so it can be tested, rendered offline, or
 //! ported to other hardware.
 
+#[cfg(not(any(test, feature = "std")))]
+use num_traits::Float;
+
 use crate::dsp::{
     EnvelopeFollower, FilterMode, PitchTracker, Shape, Strings, Svf, SvfCoeffs, Tracking,
     UnisonOscillator,
@@ -536,7 +539,7 @@ impl BassSynth {
             self.pitch += (target - self.pitch) * step;
         }
         self.note_age += dt;
-        if std::mem::take(&mut self.new_note) {
+        if core::mem::take(&mut self.new_note) {
             self.adsr.trigger();
             self.velocity = 0.0;
             self.note_age = 0.0;
@@ -658,7 +661,7 @@ impl BassSynth {
         let noise = 0.3 * c.noise * self.noise.next();
         let (filtered_sub, direct_sub) = if s.sub_direct { (0.0, sub) } else { (sub, 0.0) };
 
-        let mut out = std::array::from_fn(|ch| {
+        let mut out = core::array::from_fn(|ch| {
             let mix = 0.5 * (c.level_a * a[ch] + c.level_b * b[ch]) + noise + filtered_sub;
             let driven = drive(mix, c.drive);
             self.filters[ch].process(driven, &c.filter, s.filter_mode)

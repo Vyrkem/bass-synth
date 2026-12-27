@@ -1,6 +1,6 @@
 //! Three-band equalizer: low shelf, mid bell, high shelf.
 
-use std::f32::consts::FRAC_1_SQRT_2;
+use core::f32::consts::FRAC_1_SQRT_2;
 
 use crate::dsp::{EqBand, Svf};
 
@@ -59,7 +59,7 @@ impl Eq {
             self.reset();
             return input;
         }
-        std::array::from_fn(|ch| {
+        core::array::from_fn(|ch| {
             self.filters[ch]
                 .iter_mut()
                 .zip(&self.bands)

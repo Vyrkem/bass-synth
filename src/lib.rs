@@ -9,17 +9,11 @@
 //!
 //! Everything runs on the audio thread, without allocation or locking.
 
-pub mod dsp;
-pub mod effects;
-pub mod midi;
-pub mod modulation;
-pub mod neck;
 mod params;
-pub mod presets;
-pub mod scale;
-pub mod synth;
 mod ui;
 mod user_presets;
+
+pub use bass_engine::{dsp, effects, midi, modulation, neck, presets, scale, synth};
 
 use std::sync::Arc;
 
@@ -149,7 +143,7 @@ impl Plugin for BassSynthPlugin {
         }
         let neck = NeckSettings {
             split,
-            sounds: [parts[0].sound.value(), parts[1].sound.value()],
+            sounds: [parts[0].sound.value().0, parts[1].sound.value().0],
             patches: self.patches,
             tempo,
         };

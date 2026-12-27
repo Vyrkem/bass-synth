@@ -14,7 +14,7 @@ use nih_plug_egui::create_egui_editor;
 
 use crate::modulation::{Destination, SLOT_COUNT, SOURCE_COUNT, Slot, Source};
 use crate::neck::Sound;
-use crate::params::{EDITOR_SIZE, OscParams, PartParams, SlotParams, SynthParams, SynthStatus};
+use crate::params::{Choice, EDITOR_SIZE, OscParams, PartParams, SlotParams, SynthParams, SynthStatus};
 use crate::dsp::Tracking;
 use crate::presets::PRESETS;
 use crate::user_presets::{Library, Values};
@@ -240,7 +240,7 @@ fn draw_global_tab(ui: &mut Ui, rect: Rect, view: &View, memory: &mut EditorMemo
     panel(ui, row[0], "TRACKING", NEUTRAL, |ui| {
         ui.add_space(6.0);
         choice_row(ui, view, &p.tracking, 240.0, NEUTRAL);
-        let help = match p.tracking.value() {
+        let help = match p.tracking.value().0 {
             Tracking::Fast => "Quickest response. Mute each string before the next note.",
             Tracking::Normal => "Balance between response and tolerance.",
             Tracking::Tolerant => "Fewer stray notes when strings overlap, but a little later.",
@@ -297,12 +297,12 @@ fn part_sound(
     color: Color32,
     part: &PartParams,
 ) {
-    let sound = part.sound.value();
+    let sound = part.sound.value().0;
     let patch = part.saved.read().map(|saved| saved.0.clone()).unwrap_or_default();
     let is_patch = |name: &str| sound == Sound::Patch && patch == name;
     let selected = match sound {
         Sound::Patch => patch.as_str(),
-        _ => Sound::variants()[sound.to_index()],
+        _ => Choice(sound).name(),
     };
     ui.vertical(|ui| {
         ui.label(egui::RichText::new(title).size(12.0).color(color));
@@ -313,9 +313,9 @@ fn part_sound(
             .truncate()
             .show_ui(ui, |ui| {
                 for choice in [Sound::Current, Sound::Dry] {
-                    let name = Sound::variants()[choice.to_index()];
+                    let name = Choice(choice).name();
                     if ui.selectable_label(sound == choice, name).clicked() {
-                        widgets::choose(view, &part.sound, choice);
+                        widgets::choose(view, &part.sound, Choice(choice));
                     }
                 }
                 ui.separator();
@@ -938,7 +938,7 @@ fn draw_lfos(ui: &mut Ui, rect: Rect, view: &View, shown: &mut usize) {
 
     panel(ui, rect, "", NEUTRAL, |ui| {
         ui.push_id(titles[index], |ui| {
-            displays::lfo(ui, vec2(252.0, 44.0), lfo.shape.value(), view.lfo_phases[index], color);
+            displays::lfo(ui, vec2(252.0, 44.0), lfo.shape.value().0, view.lfo_phases[index], color);
             ui.horizontal(|ui| {
                 knob(ui, view, &lfo.rate, "Rate", color, rate);
                 ui.vertical(|ui| {
@@ -967,7 +967,7 @@ fn draw_slot(ui: &mut Ui, view: &View, slot: &SlotParams) {
     ui.horizontal(|ui| {
         ui.spacing_mut().interact_size.y = 24.0;
         combo(ui, view, &slot.source, 160.0);
-        amount_bar(ui, view, &slot.amount, vec2(500.0, 24.0), source_color(slot.source.value()));
+        amount_bar(ui, view, &slot.amount, vec2(500.0, 24.0), source_color(slot.source.value().0));
         combo(ui, view, &slot.destination, 180.0);
         let clear = ui.add_sized([24.0, 24.0], egui::Button::new("x").sense(Sense::click()));
         if clear.on_hover_text("Clear").clicked() {

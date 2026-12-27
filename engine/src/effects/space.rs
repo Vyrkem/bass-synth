@@ -1,7 +1,11 @@
 //! Effects that place the sound in a space: delay and reverb. Both cut the
 //! lows of what they add, to keep the low end dry and solid.
 
-use std::f32::consts::FRAC_1_SQRT_2;
+use alloc::{vec, vec::Vec};
+#[cfg(not(any(test, feature = "std")))]
+use num_traits::Float;
+
+use core::f32::consts::FRAC_1_SQRT_2;
 
 use crate::dsp::{FilterMode, Svf, SvfCoeffs};
 
@@ -86,7 +90,7 @@ impl Delay {
         let mask = self.lines[0].len() - 1;
         let whole = self.time as usize;
         let fraction = self.time - whole as f32;
-        let echo: [f32; 2] = std::array::from_fn(|ch| {
+        let echo: [f32; 2] = core::array::from_fn(|ch| {
             let read = |d: usize| {
                 if d > self.written { 0.0 } else { self.lines[ch][self.write_pos.wrapping_sub(d) & mask] }
             };
@@ -105,7 +109,7 @@ impl Delay {
         }
         self.write_pos = (self.write_pos + 1) & mask;
         self.written = (self.written + 1).min(mask);
-        std::array::from_fn(|ch| input[ch] + mix * echo[ch])
+        core::array::from_fn(|ch| input[ch] + mix * echo[ch])
     }
 }
 
@@ -192,7 +196,7 @@ impl Reverb {
             *gain = 0.001_f32.powf(ms * 0.001 / s.decay_s.max(0.05));
         }
         let cutoff = 800.0 * (4.0 * s.tone).exp2();
-        self.damping = (-std::f32::consts::TAU * cutoff / self.sample_rate).exp();
+        self.damping = (-core::f32::consts::TAU * cutoff / self.sample_rate).exp();
     }
 
     /// `mix` is the amount after modulation.
@@ -207,7 +211,7 @@ impl Reverb {
             self.running = true;
         }
 
-        let entering: [f32; 2] = std::array::from_fn(|ch| {
+        let entering: [f32; 2] = core::array::from_fn(|ch| {
             let x = self.low_cut[ch].process(input[ch], &self.low_cut_coeffs, FilterMode::Highpass);
             self.diffusers[ch].iter_mut().fold(x, |x, line| {
                 let late = line.read();
@@ -230,7 +234,7 @@ impl Reverb {
             let back = (self.damped[i] - shared) * self.gains[i];
             self.lines[i].write(entering[i % 2] + back);
         }
-        std::array::from_fn(|ch| input[ch] * (1.0 - 0.4 * mix) + 0.5 * mix * wet[ch])
+        core::array::from_fn(|ch| input[ch] * (1.0 - 0.4 * mix) + 0.5 * mix * wet[ch])
     }
 }
 

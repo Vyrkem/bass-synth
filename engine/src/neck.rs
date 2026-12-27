@@ -4,6 +4,7 @@
 //! Each part has its own synth, so that what one was playing can end while the
 //! other starts. Both listen to the whole bass and play only their notes.
 
+use crate::presets::Preset;
 use crate::synth::{BassSynth, NoteRange, Settings};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -142,6 +143,16 @@ impl NeckSynth {
         let target = f32::from(u8::from(dry));
         self.dry_boost += (target - self.dry_boost) / (DRY_FADE_S * self.sample_rate);
         out
+    }
+}
+
+impl From<&Preset> for Patch {
+    fn from(preset: &Preset) -> Self {
+        Self {
+            settings: preset.settings,
+            synth_level: preset.synth_level,
+            lfo_beats: [None; 2],
+        }
     }
 }
 

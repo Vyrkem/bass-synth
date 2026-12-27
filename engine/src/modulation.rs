@@ -1,6 +1,9 @@
 //! Modulation: LFOs, and the matrix routing sources to destinations.
 
-use std::f32::consts::TAU;
+#[cfg(not(any(test, feature = "std")))]
+use num_traits::Float;
+
+use core::f32::consts::TAU;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Source {
@@ -50,6 +53,29 @@ pub enum Destination {
 pub const DESTINATION_COUNT: usize = 20;
 
 impl Destination {
+    pub const ALL: [Self; DESTINATION_COUNT] = [
+        Self::None,
+        Self::Pitch,
+        Self::PitchB,
+        Self::LevelA,
+        Self::DetuneA,
+        Self::LevelB,
+        Self::DetuneB,
+        Self::Fm,
+        Self::Sub,
+        Self::Noise,
+        Self::Drive,
+        Self::Cutoff,
+        Self::Resonance,
+        Self::Lfo1Rate,
+        Self::Lfo2Rate,
+        Self::Volume,
+        Self::DistortionMid,
+        Self::DistortionHigh,
+        Self::ChorusMix,
+        Self::ReverbMix,
+    ];
+
     /// Applies a modulation of -1..=1 to a parameter value. Shared by the
     /// engine and the UI, so that the knob rings show what is really heard.
     pub fn apply(self, base: f32, modulation: f32) -> f32 {

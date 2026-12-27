@@ -1,6 +1,9 @@
 //! Three-band distortion that leaves the lows clean.
 
-use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2};
+#[cfg(not(any(test, feature = "std")))]
+use num_traits::Float;
+
+use core::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2};
 
 use crate::dsp::{FilterMode, Svf, SvfCoeffs};
 
@@ -86,7 +89,7 @@ impl Distortion {
     /// `mid` and `high` are the amounts after modulation.
     pub fn process(&mut self, input: [f32; 2], mode: DistortionMode, mid: f32, high: f32) -> [f32; 2] {
         let [split_low, split_high] = &self.splits;
-        std::array::from_fn(|ch| {
+        core::array::from_fn(|ch| {
             let b = &mut self.channels[ch];
             let low = b.low.process(input[ch], split_low, FilterMode::Lowpass);
             let low = b.align.allpass(low, split_high);
