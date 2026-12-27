@@ -123,3 +123,6 @@ cargo test --release -p bass-engine --no-default-features --test embedded
 ## License
 
 GPL-3.0-or-later. The VST3 bindings used by nih-plug are GPLv3.
+
+The hardware in `hardware/` (schematics and enclosure) is under
+[CERN-OHL-S-2.0](hardware/LICENSE). It has not been built or tested yet.
