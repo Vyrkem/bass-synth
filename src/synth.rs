@@ -13,6 +13,7 @@ use crate::effects::{
 use crate::modulation::{
     Adsr, AdsrSettings, DESTINATION_COUNT, Destination, Lfo, LfoShape, Noise, SLOT_COUNT, SOURCE_COUNT, Slot, Source,
 };
+use crate::scale::Scale;
 
 /// Envelopes, LFOs and modulations are updated once per this many samples.
 pub const CONTROL_INTERVAL: usize = 8;
@@ -80,6 +81,10 @@ pub struct Settings {
     pub glide_s: f32,
     /// Snap to the nearest semitone (loses bends and vibrato).
     pub snap: bool,
+    /// Snap to the notes of this scale, even without `snap`.
+    pub scale: Scale,
+    /// Root of the scale, 0..=11 from C.
+    pub key: i32,
 
     pub osc_a: OscSettings,
     pub osc_b: OscSettings,
@@ -123,6 +128,8 @@ impl Settings {
         strings: Strings::Five,
         glide_s: 0.01,
         snap: false,
+        scale: Scale::Chromatic,
+        key: 0,
         osc_a: OscSettings {
             shape: Shape::Saw,
             octave: 0,
@@ -276,6 +283,8 @@ pub struct BassSynth {
     gate_open: bool,
     gate_gain: f32,
     range: NoteRange,
+    /// Pitch of the string, before it is snapped.
+    string_pitch: Option<f32>,
     /// Pitch heard, in MIDI notes, in the range or not. `None` until the first
     /// note.
     heard_pitch: Option<f32>,
@@ -328,6 +337,7 @@ impl BassSynth {
             gate_open: false,
             gate_gain: 0.0,
             range: NoteRange::ALL,
+            string_pitch: None,
             heard_pitch: None,
             started: 0,
             target_pitch: None,
@@ -373,6 +383,7 @@ impl BassSynth {
         self.volume = 0.0;
         self.gate_open = false;
         self.gate_gain = 0.0;
+        self.string_pitch = None;
         self.heard_pitch = None;
         self.target_pitch = None;
         self.tracking = false;
@@ -443,14 +454,21 @@ impl BassSynth {
         }
 
         let tracked = self.tracker.process(input).filter(|_| self.gate_open);
+        let mut same_after_snap = false;
         if let Some(freq) = tracked {
-            let mut target = 69.0 + 12.0 * (freq / 440.0).log2();
-            if s.snap {
-                target = target.round();
-            }
-            let jumped = self
-                .heard_pitch
-                .is_none_or(|old| (target - old).abs() > NEW_NOTE_SEMITONES);
+            let string = 69.0 + 12.0 * (freq / 440.0).log2();
+            let held = self.heard_pitch.filter(|_| self.tracking);
+            // Not only with `snap`, which presets change: the scale stays.
+            let snap = s.snap || s.scale != Scale::Chromatic;
+            let target = if snap { s.scale.snap(s.key, string, held) } else { string };
+            let far = |old: Option<f32>, new: f32| {
+                old.is_none_or(|old| (new - old).abs() > NEW_NOTE_SEMITONES)
+            };
+            // Two notes of the string can end up on the same one of the scale.
+            let other_note = far(self.string_pitch, string);
+            same_after_snap = other_note && held == Some(target);
+            let jumped = other_note || far(self.heard_pitch, target);
+            self.string_pitch = Some(string);
             let starts = !self.tracking || jumped;
             if starts {
                 self.started = target.round() as i32;
@@ -466,7 +484,7 @@ impl BassSynth {
         }
         self.tracking = tracked.is_some();
         self.sounding = self.tracking && self.range.contains(self.started);
-        self.repeated = self.tracker.take_repeated() && self.tracking;
+        self.repeated = (self.tracker.take_repeated() || same_after_snap) && self.tracking;
         self.new_note |= self.repeated && self.sounding;
 
         if self.control_count == 0 {

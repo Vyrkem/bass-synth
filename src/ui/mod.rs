@@ -248,6 +248,14 @@ fn draw_global_tab(ui: &mut Ui, rect: Rect, view: &View, memory: &mut EditorMemo
         ui.label(egui::RichText::new(help).size(12.0).color(DIM));
         ui.add_space(12.0);
         option(ui, view, &p.snap, "Snap", "Plays exact semitones. Bends, slides and vibrato are lost.");
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Scale").size(12.0));
+            combo(ui, view, &p.key, 60.0);
+            combo(ui, view, &p.scale, 170.0);
+        });
+        let help = "Corrects wrong notes, whatever the preset. Bends and slides are lost too.";
+        ui.label(egui::RichText::new(help).size(12.0).color(DIM));
+        ui.add_space(8.0);
         knob_option(
             ui,
             view,

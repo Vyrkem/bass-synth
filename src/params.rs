@@ -17,6 +17,7 @@ use crate::midi::{MidiSettings, Zone};
 use crate::modulation::{AdsrSettings, Destination, LfoShape, SLOT_COUNT, SOURCE_COUNT, Slot, Source};
 use crate::neck::{Patch, Sound};
 use crate::presets::{PRESETS, Preset};
+use crate::scale::Scale;
 use crate::synth::{BassSynth, LfoSettings, OscSettings, Settings};
 use crate::user_presets::Values;
 
@@ -64,6 +65,50 @@ param_enum!(Strings {
     Four = "4", "4";
     Five = "5", "5";
     Six = "6", "6";
+});
+
+param_enum!(Scale {
+    Chromatic = "chroma", "All notes";
+    Major = "major", "Major";
+    Minor = "minor", "Minor";
+    MajorPentatonic = "majpent", "Major pentatonic";
+    MinorPentatonic = "minpent", "Minor pentatonic";
+    Blues = "blues", "Blues";
+    Dorian = "dorian", "Dorian";
+    Phrygian = "phryg", "Phrygian";
+    HarmonicMinor = "harmin", "Harmonic minor";
+});
+
+/// Root of the scale, in semitones from C.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Key {
+    C,
+    Cs,
+    D,
+    Ds,
+    E,
+    F,
+    Fs,
+    G,
+    Gs,
+    A,
+    As,
+    B,
+}
+
+param_enum!(Key {
+    C = "c", "C";
+    Cs = "cs", "C#";
+    D = "d", "D";
+    Ds = "ds", "D#";
+    E = "e", "E";
+    F = "f", "F";
+    Fs = "fs", "F#";
+    G = "g", "G";
+    Gs = "gs", "G#";
+    A = "a", "A";
+    As = "as", "A#";
+    B = "b", "B";
 });
 
 param_enum!(Sound {
@@ -955,6 +1000,10 @@ pub struct SynthParams {
     pub glide: FloatParam,
     #[id = "snap"]
     pub snap: BoolParam,
+    #[id = "scale"]
+    pub scale: EnumParam<Scale>,
+    #[id = "key"]
+    pub key: EnumParam<Key>,
 
     // No prefix for A: keeps the ids of the single-oscillator version.
     #[nested(group = "Oscillator A")]
@@ -1032,6 +1081,8 @@ impl Default for SynthParams {
             strings: EnumParam::new("Strings", d.strings),
             glide: milliseconds("Glide", d.glide_s, 500.0),
             snap: BoolParam::new("Snap to semitone", d.snap),
+            scale: EnumParam::new("Scale", d.scale),
+            key: EnumParam::new("Key", Key::from_index(d.key as usize)),
 
             osc_a: OscParams::new("A", &d.osc_a),
             osc_b: OscParams::new("B", &d.osc_b),
@@ -1083,9 +1134,9 @@ fn set<P: Param>(setter: &ParamSetter, param: &P, value: P::Plain) {
 }
 
 /// Depend on the bass, the player or the routing: not part of a preset.
-const NOT_IN_PRESETS: [&str; 18] = [
+const NOT_IN_PRESETS: [&str; 20] = [
     "sens", "gate", "repeat", "track", "string", "dry", "midi", "midch", "midoct", "midspl", "midnot",
-    "psound_1", "psound_2", "midch2", "midoc2", "midbnd", "midrng", "midvel",
+    "psound_1", "psound_2", "midch2", "midoc2", "midbnd", "midrng", "midvel", "scale", "key",
 ];
 
 impl SynthParams {
@@ -1184,6 +1235,8 @@ impl SynthParams {
             strings: _,
             glide_s,
             snap,
+            scale: _,
+            key: _,
             osc_a,
             osc_b,
             fm,
@@ -1276,6 +1329,8 @@ impl SynthParams {
             strings: from.get(&self.strings),
             glide_s: from.get(&self.glide) / 1000.0,
             snap: from.get(&self.snap),
+            scale: from.get(&self.scale),
+            key: from.get(&self.key) as i32,
             osc_a: self.osc_a.next(from),
             osc_b: self.osc_b.next(from),
             fm: from.smooth(&self.fm),
@@ -1448,6 +1503,8 @@ mod tests {
         check::<FilterMode>();
         check::<Tracking>();
         check::<Strings>();
+        check::<Scale>();
+        check::<Key>();
         check::<Sound>();
         check::<DistortionMode>();
         check::<LfoShape>();

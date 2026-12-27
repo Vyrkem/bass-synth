@@ -1,6 +1,6 @@
 //! Factory presets.
 //!
-//! A preset changes the sound only. Sensitivity, gate, repeat, tracking and strings
+//! A preset changes the sound only. Sensitivity, gate, repeat, tracking, strings and scale
 //! depend on the bass and the player, and the dry level on the routing, so they are left alone.
 
 use crate::dsp::{FilterMode, Shape};
@@ -10,7 +10,8 @@ use crate::synth::{LfoSettings, OscSettings, Settings};
 
 pub struct Preset {
     pub name: &'static str,
-    /// `sensitivity`, `gate`, `repeat`, `tracking` and `strings` are ignored.
+    /// `sensitivity`, `gate`, `repeat`, `tracking`, `strings`, `scale` and
+    /// `key` are ignored.
     pub settings: Settings,
     /// Also compensates for the loudness differences between presets.
     pub synth_level: f32,

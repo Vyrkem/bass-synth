@@ -44,7 +44,7 @@ cargo run --release --bin render -- in.wav out.wav "Reese"
 
 The tracker follows one note at a time, like an octaver pedal: mute each string
 before the next one. In the GLOBAL tab, **Tolerant** forgives more, **Fast**
-answers sooner. Expect 25 to 60 ms before a note is found, low notes being the
+answers sooner. A **Scale** corrects wrong notes. Expect 25 to 60 ms before a note is found, low notes being the
 slowest.
 
 ## Sound
@@ -87,8 +87,8 @@ choose the bass track as its source.
 
 ## Code
 
-The engine (`dsp`, `synth`, `neck`, `modulation`, `effects`, `midi`, `presets`) does not
-depend on the plugin framework, [nih-plug](https://github.com/robbert-vdh/nih-plug).
+The engine (`dsp`, `synth`, `neck`, `modulation`, `effects`, `midi`, `presets`,
+`scale`) does not depend on the plugin framework, [nih-plug](https://github.com/robbert-vdh/nih-plug).
 It neither allocates nor locks on the audio thread.
 
 | To change | Look at |

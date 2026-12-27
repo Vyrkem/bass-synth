@@ -16,6 +16,7 @@ pub mod modulation;
 pub mod neck;
 mod params;
 pub mod presets;
+pub mod scale;
 pub mod synth;
 mod ui;
 mod user_presets;
@@ -66,8 +67,10 @@ const fn layout(channels: NonZeroU32, dry_out: &'static [NonZeroU32]) -> AudioIO
         aux_output_ports: dry_out,
         names: PortNames {
             layout: None,
-            main_input: Some("Bass"),
-            main_output: Some("Mix"),
+            // Unnamed: nih-plug gives the output the name of the input, and JACK
+            // refuses two ports with the same name.
+            main_input: None,
+            main_output: None,
             aux_inputs: &[],
             aux_outputs: if dry_out.is_empty() { &[] } else { &["Dry"] },
         },

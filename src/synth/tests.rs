@@ -554,3 +554,21 @@ fn four_strings_reach_drop_d_but_nothing_lower() {
     let low_b = lowest_heard(30.87);
     assert!(low_b.is_none_or(|note| note > 25.0), "{low_b:?}");
 }
+
+#[test]
+fn a_scale_corrects_wrong_notes_but_plays_them_all() {
+    // C, C#, D, in C major: the C# is played as a second C or D.
+    let settings = Settings { scale: Scale::Major, key: 0, ..Settings::DEFAULT };
+    for bends in [false, true] {
+        let mut synth = BassSynth::new(SR);
+        let mut converter = MidiConverter::new(SR);
+        let mut events = Vec::new();
+        for x in [65.41, 69.3, 73.42].into_iter().flat_map(|freq| pluck(freq, 0.4, SR)) {
+            synth.process(x, &settings);
+            let (note, repeated) = (synth.playing_note(), synth.repeated());
+            converter.process(note, repeated, synth.level(), &midi_settings(bends), |e| events.push(e));
+        }
+        let notes = started(&events);
+        assert!(notes == [36, 36, 38] || notes == [36, 38, 38], "bends {bends}: {notes:?}");
+    }
+}

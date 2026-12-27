@@ -155,6 +155,8 @@ impl Patch {
             repeat: current.repeat,
             tracking: current.tracking,
             strings: current.strings,
+            scale: current.scale,
+            key: current.key,
             ..self.settings
         };
         for (lfo, beats) in settings.lfos.iter_mut().zip(self.lfo_beats) {
@@ -170,6 +172,7 @@ impl Patch {
 mod tests {
     use super::*;
     use crate::presets::PRESETS;
+    use crate::scale::Scale;
 
     const SR: f32 = 48_000.0;
 
@@ -266,6 +269,13 @@ mod tests {
         settings.patches[0].settings.reverb.mix = 1.0;
         let (out, _) = play(&settings);
         assert!(loudest(&out[30_000..36_000]) > 1e-3);
+    }
+
+    #[test]
+    fn a_preset_plays_in_the_current_scale() {
+        let current = Settings { scale: Scale::Dorian, key: 9, ..Settings::DEFAULT };
+        let settings = patch("Reese").for_bass_of(&current, 120.0);
+        assert_eq!((settings.scale, settings.key), (Scale::Dorian, 9));
     }
 
     #[test]
