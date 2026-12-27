@@ -1,3 +1,6 @@
+[workspace]
+members = ["engine"]
+
 [package]
 name = "bass-synth"
 version = "0.1.0"
@@ -19,6 +22,7 @@ path = "src/bin/standalone.rs"
 required-features = ["standalone"]
 
 [dependencies]
+bass-engine = { path = "engine" }
 nih_plug = { git = "https://github.com/robbert-vdh/nih-plug" }
 nih_plug_egui = { git = "https://github.com/robbert-vdh/nih-plug" }
 atomic_float = "1.0"

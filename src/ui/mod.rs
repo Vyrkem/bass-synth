@@ -13,10 +13,11 @@ use nih_plug_egui::egui::{self, Align2, Color32, FontId, Rect, Sense, Ui, pos2, 
 use nih_plug_egui::create_egui_editor;
 
 use crate::modulation::{Destination, SLOT_COUNT, SOURCE_COUNT, Slot, Source};
-use crate::params::{EDITOR_SIZE, OscParams, SlotParams, SynthParams, SynthStatus};
+use crate::neck::Sound;
+use crate::params::{Choice, EDITOR_SIZE, OscParams, PartParams, SlotParams, SynthParams, SynthStatus};
 use crate::dsp::Tracking;
 use crate::presets::PRESETS;
-use crate::user_presets::Library;
+use crate::user_presets::{Library, Values};
 use widgets::{amount_bar, choice_row, combo, knob, source_chip, toggle};
 
 pub const BACKGROUND: Color32 = Color32::from_rgb(18, 20, 24);
@@ -29,6 +30,9 @@ pub const OSC_A: Color32 = Color32::from_rgb(94, 176, 255);
 pub const OSC_B: Color32 = Color32::from_rgb(186, 142, 255);
 pub const FILTER: Color32 = Color32::from_rgb(120, 220, 160);
 pub const DISTORTION: Color32 = Color32::from_rgb(255, 122, 92);
+pub const COMPRESSOR: Color32 = Color32::from_rgb(240, 196, 92);
+pub const EQ: Color32 = Color32::from_rgb(132, 214, 120);
+pub const REVERB: Color32 = Color32::from_rgb(200, 150, 240);
 pub const CHORUS: Color32 = Color32::from_rgb(122, 162, 255);
 pub const NEUTRAL: Color32 = Color32::from_rgb(196, 202, 212);
 
@@ -53,6 +57,7 @@ enum Tab {
     Osc,
     Fx,
     Matrix,
+    Midi,
     Global,
 }
 
@@ -82,7 +87,10 @@ pub struct View<'a> {
     pub slots: [Slot; SLOT_COUNT],
     pub sources: [f32; SOURCE_COUNT],
     pub playing: bool,
+    /// Note being played.
+    pub note: Option<i32>,
     pub cutoff_hz: f32,
+    pub compression_db: f32,
     pub lfo_phases: [f32; 2],
 }
 
@@ -123,7 +131,9 @@ pub fn create_editor(
                 slots: std::array::from_fn(|i| params.mods[i].slot()),
                 sources: std::array::from_fn(|i| load(&status.sources[i])),
                 playing: note != i32::MIN,
+                note: (note != i32::MIN).then_some(note),
                 cutoff_hz: load(&status.cutoff_hz),
+                compression_db: load(&status.compression_db),
                 lfo_phases: std::array::from_fn(|i| load(&status.lfo_phases[i])),
             };
             memory.envelope.push_back(view.sources[Source::Envelope as usize]);
@@ -169,7 +179,8 @@ fn draw(ui: &mut Ui, view: &View, memory: &mut EditorMemory, note: i32, level: f
         Tab::Osc => draw_osc_tab(ui, rows[1], view),
         Tab::Fx => draw_fx_tab(ui, rows[1], view),
         Tab::Matrix => draw_matrix_tab(ui, rows[1], view),
-        Tab::Global => draw_global_tab(ui, rows[1], view),
+        Tab::Midi => draw_midi_tab(ui, rows[1], view),
+        Tab::Global => draw_global_tab(ui, rows[1], view, memory),
     }
     // On every tab, so that sources can be dragged onto any knob.
     draw_sources(ui, rows[2], view, memory);
@@ -196,9 +207,15 @@ fn draw_osc_tab(ui: &mut Ui, rect: Rect, view: &View) {
 }
 
 fn draw_fx_tab(ui: &mut Ui, rect: Rect, view: &View) {
-    let row = split_columns(rect, &[572.0, 384.0]);
+    // In the order of the signal.
+    let rows = split_rows(rect, &[130.0, 130.0]);
+    let row = split_columns(rows[0], &[446.0, 510.0]);
     draw_distortion(ui, row[0], view);
+    draw_compressor(ui, row[1], view);
+    let row = split_columns(rows[1], &[474.0, 206.0, 268.0]);
+    draw_eq(ui, row[0], view);
     draw_chorus(ui, row[1], view);
+    draw_reverb(ui, row[2], view);
 }
 
 fn draw_matrix_tab(ui: &mut Ui, rect: Rect, view: &View) {
@@ -209,57 +226,193 @@ fn draw_matrix_tab(ui: &mut Ui, rect: Rect, view: &View) {
     });
 }
 
-fn draw_global_tab(ui: &mut Ui, rect: Rect, view: &View) {
+fn draw_global_tab(ui: &mut Ui, rect: Rect, view: &View, memory: &mut EditorMemory) {
     let p = view.params;
     let row = split_columns(rect, &[478.0, 478.0]);
-    let option = |ui: &mut Ui, param: &BoolParam, label: &str, help: &str| {
-        toggle(ui, view, param, label);
+    panel(ui, row[1], "BASS", NEUTRAL, |ui| {
+        ui.add_space(6.0);
+        choice_row(ui, view, &p.strings, 240.0, NEUTRAL);
+        let help = "Strings of your bass. With 4, nothing below a drop D is taken for a note.";
         ui.label(egui::RichText::new(help).size(12.0).color(DIM));
-        ui.add_space(12.0);
-    };
-    let knob_option = |ui: &mut Ui, knob: &dyn Fn(&mut Ui), help: &str| {
-        ui.horizontal(|ui| {
-            knob(ui);
-            ui.label(egui::RichText::new(help).size(12.0).color(DIM));
-        });
         ui.add_space(8.0);
-    };
+        draw_neck(ui, row[1].width() - 14.0, view, memory);
+    });
     panel(ui, row[0], "TRACKING", NEUTRAL, |ui| {
         ui.add_space(6.0);
         choice_row(ui, view, &p.tracking, 240.0, NEUTRAL);
-        let help = match p.tracking.value() {
+        let help = match p.tracking.value().0 {
             Tracking::Fast => "Quickest response. Mute each string before the next note.",
             Tracking::Normal => "Balance between response and tolerance.",
             Tracking::Tolerant => "Fewer stray notes when strings overlap, but a little later.",
         };
         ui.label(egui::RichText::new(help).size(12.0).color(DIM));
         ui.add_space(12.0);
-        option(ui, &p.snap, "Snap", "Plays exact semitones. Bends, slides and vibrato are lost.");
+        option(ui, view, &p.snap, "Snap", "Plays exact semitones. Bends, slides and vibrato are lost.");
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Scale").size(12.0));
+            combo(ui, view, &p.key, 60.0);
+            combo(ui, view, &p.scale, 170.0);
+        });
+        let help = "Corrects wrong notes, whatever the preset. Bends and slides are lost too.";
+        ui.label(egui::RichText::new(help).size(12.0).color(DIM));
+        ui.add_space(8.0);
         knob_option(
             ui,
-            &|ui| {
-                knob(ui, view, &p.repeat, "Repeat", NEUTRAL, Destination::None);
-            },
+            view,
+            &p.repeat,
+            "Repeat",
             "How easily playing the same note again restarts it.\nLower it if notes trigger twice, raise it if some are missed.",
         );
     });
-    panel(ui, row[1], "MIDI", NEUTRAL, |ui| {
-        ui.add_space(6.0);
-        option(ui, &p.midi_out, "MIDI out", "Sends the notes you play to other instruments.");
-        knob_option(
-            ui,
-            &|ui| {
-                knob(ui, view, &p.midi_octave, "Octave", NEUTRAL, Destination::None);
-            },
-            "Shifts the notes sent, not the sound of this synth.",
-        );
-        option(
-            ui,
-            &p.midi_bend,
-            "Bends",
-            "Sends slides as pitch bend. Set the other synth to +/-2 semitones.",
-        );
+}
+
+/// The split of the neck, and the sound of each part.
+fn draw_neck(ui: &mut Ui, width: f32, view: &View, memory: &mut EditorMemory) {
+    let neck = &view.params.neck;
+    let split = neck.split.value();
+    toggle(ui, view, &neck.split, "Split");
+    let help = "Gives each part of the neck its own sound. The pitch decides, not the string.";
+    ui.label(egui::RichText::new(help).size(12.0).color(DIM));
+    displays::neck(ui, vec2(width, 50.0), view, split, OSC_A, OSC_B);
+    if !split {
+        return;
+    }
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        part_sound(ui, view, memory, "LOW", OSC_A, &neck.parts[0]);
+        ui.add_space(12.0);
+        knob(ui, view, &neck.split_note, "Split at", NEUTRAL, Destination::None)
+            .on_hover_text("First note of the high part");
+        ui.add_space(12.0);
+        part_sound(ui, view, memory, "HIGH", OSC_B, &neck.parts[1]);
     });
+}
+
+/// Menu with the current sound, the dry bass, and every preset.
+fn part_sound(
+    ui: &mut Ui,
+    view: &View,
+    memory: &mut EditorMemory,
+    title: &str,
+    color: Color32,
+    part: &PartParams,
+) {
+    let sound = part.sound.value().0;
+    let patch = part.saved.read().map(|saved| saved.0.clone()).unwrap_or_default();
+    let is_patch = |name: &str| sound == Sound::Patch && patch == name;
+    let selected = match sound {
+        Sound::Patch => patch.as_str(),
+        _ => Choice(sound).name(),
+    };
+    ui.vertical(|ui| {
+        ui.label(egui::RichText::new(title).size(12.0).color(color));
+        let list = egui::ComboBox::from_id_salt(title)
+            .selected_text(selected)
+            .width(160.0)
+            .height(440.0)
+            .truncate()
+            .show_ui(ui, |ui| {
+                for choice in [Sound::Current, Sound::Dry] {
+                    let name = Choice(choice).name();
+                    if ui.selectable_label(sound == choice, name).clicked() {
+                        widgets::choose(view, &part.sound, Choice(choice));
+                    }
+                }
+                ui.separator();
+                for preset in &PRESETS {
+                    if ui.selectable_label(is_patch(preset.name), preset.name).clicked() {
+                        let saved = (preset.name.to_string(), Values::new());
+                        view.params.set_part_patch(view.setter, part, saved);
+                    }
+                }
+                if !memory.library.names().is_empty() {
+                    ui.separator();
+                    ui.label(egui::RichText::new("MY PRESETS").size(11.0).color(DIM));
+                }
+                for name in memory.library.names() {
+                    if ui.selectable_label(is_patch(name), name).clicked() {
+                        match memory.library.load(name) {
+                            Ok(values) => {
+                                let saved = (name.clone(), values);
+                                view.params.set_part_patch(view.setter, part, saved);
+                            }
+                            Err(error) => memory.saving = Some(Saving::new(name.clone(), error)),
+                        }
+                    }
+                }
+            });
+        if list.response.clicked() {
+            memory.library.refresh();
+        }
+    });
+}
+
+fn draw_midi_tab(ui: &mut Ui, rect: Rect, view: &View) {
+    let m = &view.params.midi;
+    let neck = &view.params.neck;
+    let row = split_columns(rect, &[398.0, 558.0]);
+    panel(ui, row[0], "OUTPUT", NEUTRAL, |ui| {
+        ui.add_space(6.0);
+        option(ui, view, &m.on, "MIDI out", "Sends the notes you play to other instruments.");
+        option(ui, view, &m.bend, "Bends", "Sends slides as pitch bend.");
+        knob_option(ui, view, &m.bend_range, "Range", "Bend range, in semitones.\nSet the same on the other instrument.");
+        knob_option(ui, view, &m.velocity, "Velocity", "How much the velocity follows your playing.\nAt zero, every note is equally loud.");
+    });
+    panel(ui, row[1], "NECK", NEUTRAL, |ui| {
+        ui.add_space(6.0);
+        let help = "Sends the low and high notes to two channels. The pitch decides, not the string.";
+        option(ui, view, &neck.split, "Split", help);
+        displays::neck(ui, vec2(row[1].width() - 14.0, 62.0), view, m.on.value(), OSC_A, OSC_B);
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            let split = neck.split.value();
+            zone(ui, view, if split { "LOW" } else { "ALL NOTES" }, OSC_A, &m.channel, &m.octave);
+            if split {
+                ui.add_space(24.0);
+                ui.vertical(|ui| {
+                    ui.add_space(20.0);
+                    knob(ui, view, &neck.split_note, "Split at", NEUTRAL, Destination::None)
+                        .on_hover_text("First note of the high part");
+                });
+                ui.add_space(24.0);
+                zone(ui, view, "HIGH", OSC_B, &m.high_channel, &m.high_octave);
+            }
+        });
+    });
+}
+
+/// Where a part of the neck is sent.
+fn zone(ui: &mut Ui, view: &View, title: &str, color: Color32, channel: &IntParam, octave: &IntParam) {
+    ui.vertical(|ui| {
+        ui.label(egui::RichText::new(title).size(12.0).color(color));
+        ui.horizontal(|ui| {
+            let label = format!("Channel {}", channel.value());
+            knob(ui, view, channel, &label, color, Destination::None);
+            // With its sign, except for zero.
+            let label = match octave.value() {
+                0 => "Octave 0".to_string(),
+                shift => format!("Octave {shift:+}"),
+            };
+            knob(ui, view, octave, &label, color, Destination::None)
+                .on_hover_text("Shifts the notes sent, not the sound of this synth");
+        });
+    });
+}
+
+/// Switch with its explanation below.
+fn option(ui: &mut Ui, view: &View, param: &BoolParam, label: &str, help: &str) {
+    toggle(ui, view, param, label);
+    ui.label(egui::RichText::new(help).size(12.0).color(DIM));
+    ui.add_space(12.0);
+}
+
+/// Knob with its explanation beside.
+fn knob_option<P: Param>(ui: &mut Ui, view: &View, param: &P, label: &str, help: &str) {
+    ui.horizontal(|ui| {
+        knob(ui, view, param, label, NEUTRAL, Destination::None);
+        ui.label(egui::RichText::new(help).size(12.0).color(DIM));
+    });
+    ui.add_space(8.0);
 }
 
 fn draw_sources(ui: &mut Ui, rect: Rect, view: &View, memory: &mut EditorMemory) {
@@ -349,6 +502,12 @@ fn source_panel(
     chip
 }
 
+fn note_name(note: i32) -> String {
+    const NAMES: [&str; 12] =
+        ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+    format!("{}{}", NAMES[note.rem_euclid(12) as usize], note.div_euclid(12) - 1)
+}
+
 fn draw_top_bar(
     ui: &mut Ui,
     rect: Rect,
@@ -357,9 +516,6 @@ fn draw_top_bar(
     note: i32,
     level: f32,
 ) {
-    const NOTE_NAMES: [&str; 12] =
-        ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
-
     let painter = ui.painter();
     painter.rect_filled(rect, 5.0, PANEL);
     painter.text(
@@ -391,7 +547,7 @@ fn draw_top_bar(
     let name = if note == i32::MIN {
         "--".to_string()
     } else {
-        format!("{}{}", NOTE_NAMES[note.rem_euclid(12) as usize], note.div_euclid(12) - 1)
+        note_name(note)
     };
     painter.text(
         rect.right_center() - vec2(14.0, 0.0),
@@ -401,7 +557,7 @@ fn draw_top_bar(
         TEXT,
     );
 
-    let tabs = Rect::from_min_size(rect.left_top() + vec2(136.0, 0.0), vec2(272.0, rect.height()));
+    let tabs = Rect::from_min_size(rect.left_top() + vec2(126.0, 0.0), vec2(296.0, rect.height()));
     draw_tabs(ui, tabs, view, &mut memory.tab);
 
     let browser = Rect::from_min_size(rect.left_top() + vec2(428.0, 7.0), vec2(262.0, 26.0));
@@ -558,7 +714,9 @@ fn draw_saving(ctx: &egui::Context, position: egui::Pos2, view: &View, memory: &
 
 fn draw_tabs(ui: &mut Ui, rect: Rect, view: &View, current: &mut Tab) {
     let p = view.params;
-    let effects = [&p.distortion.on, &p.chorus.on].iter().filter(|on| on.value()).count();
+    let switches =
+        [&p.distortion.on, &p.compressor.on, &p.eq.on, &p.chorus.on, &p.reverb.on];
+    let effects = switches.iter().filter(|on| on.value()).count();
     let routed = view
         .slots
         .iter()
@@ -571,9 +729,10 @@ fn draw_tabs(ui: &mut Ui, rect: Rect, view: &View, current: &mut Tab) {
         (Tab::Osc, "OSC", 0),
         (Tab::Fx, "FX", effects),
         (Tab::Matrix, "MATRIX", routed),
+        (Tab::Midi, "MIDI", 0),
         (Tab::Global, "GLOBAL", 0),
     ];
-    for (rect, (tab, name, active)) in split_columns(rect, &[52.0, 52.0, 78.0, 66.0]).into_iter().zip(tabs) {
+    for (rect, (tab, name, active)) in split_columns(rect, &[44.0, 44.0, 74.0, 44.0, 58.0]).into_iter().zip(tabs) {
         let response = ui.interact(rect, ui.id().with(("tab", name)), Sense::click());
         // Hovering with a source in hand opens the tab, to drop it there.
         if response.clicked() || (dragging && response.contains_pointer()) {
@@ -638,17 +797,39 @@ fn draw_filter(ui: &mut Ui, rect: Rect, view: &View) {
     });
 }
 
+/// Panel of an effect, with its switch in the corner.
+fn effect_panel(
+    ui: &mut Ui,
+    rect: Rect,
+    view: &View,
+    title: &str,
+    color: Color32,
+    on: &BoolParam,
+    contents: impl FnOnce(&mut Ui),
+) {
+    panel(ui, rect, title, color, contents);
+    corner(ui, rect, title, |ui| {
+        toggle(ui, view, on, "On");
+    });
+}
+
+/// Controls in the top right corner of a panel.
+fn corner(ui: &mut Ui, panel: Rect, id: &str, contents: impl FnOnce(&mut Ui)) {
+    let rect = Rect::from_min_size(panel.right_top() + vec2(-86.0, 3.0), vec2(82.0, 20.0));
+    ui.allocate_new_ui(egui::UiBuilder::new().id_salt((id, "corner")).max_rect(rect), |ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), contents);
+    });
+}
+
 fn draw_distortion(ui: &mut Ui, rect: Rect, view: &View) {
     let d = &view.params.distortion;
-    panel(ui, rect, "DISTORTION", DISTORTION, |ui| {
+    effect_panel(ui, rect, view, "DISTORTION", DISTORTION, &d.on, |ui| {
         ui.horizontal(|ui| {
-            displays::distortion(ui, vec2(280.0, 228.0), view, DISTORTION);
-            ui.add_space(8.0);
+            displays::distortion(ui, vec2(168.0, 100.0), view, DISTORTION);
+            ui.add_space(4.0);
             ui.vertical(|ui| {
-                toggle(ui, view, &d.on, "On");
-                ui.add_space(8.0);
                 choice_row(ui, view, &d.mode, 252.0, DISTORTION);
-                ui.add_space(16.0);
+                ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     knob(ui, view, &d.mid, "Mid", DISTORTION, Destination::DistortionMid);
                     knob(ui, view, &d.high, "High", DISTORTION, Destination::DistortionHigh);
@@ -661,17 +842,68 @@ fn draw_distortion(ui: &mut Ui, rect: Rect, view: &View) {
     });
 }
 
+fn draw_compressor(ui: &mut Ui, rect: Rect, view: &View) {
+    let c = &view.params.compressor;
+    effect_panel(ui, rect, view, "COMPRESSOR", COMPRESSOR, &c.on, |ui| {
+        ui.horizontal(|ui| {
+            displays::compressor(ui, vec2(168.0, 100.0), view, COMPRESSOR);
+            ui.add_space(4.0);
+            ui.vertical(|ui| {
+                ui.add_space(36.0);
+                ui.horizontal(|ui| {
+                    knob(ui, view, &c.threshold, "Threshold", COMPRESSOR, Destination::None)
+                        .on_hover_text("Louder than this is turned down");
+                    knob(ui, view, &c.ratio, "Ratio", COMPRESSOR, Destination::None);
+                    knob(ui, view, &c.attack, "Attack", COMPRESSOR, Destination::None)
+                        .on_hover_text("Slower lets more of the pluck through");
+                    knob(ui, view, &c.release, "Release", COMPRESSOR, Destination::None);
+                    knob(ui, view, &c.makeup, "Gain", COMPRESSOR, Destination::None);
+                });
+            });
+        });
+    });
+}
+
+fn draw_eq(ui: &mut Ui, rect: Rect, view: &View) {
+    let e = &view.params.eq;
+    effect_panel(ui, rect, view, "EQ", EQ, &e.on, |ui| {
+        displays::eq(ui, vec2(rect.width() - 14.0, 40.0), e, EQ);
+        ui.horizontal(|ui| {
+            knob(ui, view, &e.low_gain, "Low", EQ, Destination::None);
+            knob(ui, view, &e.low_freq, "Low freq", EQ, Destination::None);
+            knob(ui, view, &e.mid_gain, "Mid", EQ, Destination::None);
+            knob(ui, view, &e.mid_freq, "Mid freq", EQ, Destination::None);
+            knob(ui, view, &e.mid_q, "Mid Q", EQ, Destination::None)
+                .on_hover_text("Higher is narrower");
+            knob(ui, view, &e.high_gain, "High", EQ, Destination::None);
+            knob(ui, view, &e.high_freq, "High freq", EQ, Destination::None);
+        });
+    });
+}
+
 fn draw_chorus(ui: &mut Ui, rect: Rect, view: &View) {
     let c = &view.params.chorus;
-    panel(ui, rect, "CHORUS", CHORUS, |ui| {
-        displays::chorus(ui, vec2(368.0, 100.0), c, CHORUS);
-        ui.add_space(8.0);
-        toggle(ui, view, &c.on, "On");
-        ui.add_space(8.0);
+    effect_panel(ui, rect, view, "CHORUS", CHORUS, &c.on, |ui| {
+        displays::chorus(ui, vec2(rect.width() - 14.0, 40.0), c, CHORUS);
         ui.horizontal(|ui| {
             knob(ui, view, &c.rate, "Rate", CHORUS, Destination::None);
             knob(ui, view, &c.depth, "Depth", CHORUS, Destination::None);
             knob(ui, view, &c.mix, "Mix", CHORUS, Destination::ChorusMix);
+        });
+    });
+}
+
+fn draw_reverb(ui: &mut Ui, rect: Rect, view: &View) {
+    let r = &view.params.reverb;
+    effect_panel(ui, rect, view, "REVERB", REVERB, &r.on, |ui| {
+        displays::reverb(ui, vec2(rect.width() - 14.0, 40.0), r, REVERB);
+        ui.horizontal(|ui| {
+            knob(ui, view, &r.decay, "Decay", REVERB, Destination::None);
+            knob(ui, view, &r.damp, "Damp", REVERB, Destination::None)
+                .on_hover_text("Highs above this die out faster");
+            knob(ui, view, &r.low_cut, "Low cut", REVERB, Destination::None)
+                .on_hover_text("No reverb below this: keeps the low end clear");
+            knob(ui, view, &r.mix, "Mix", REVERB, Destination::ReverbMix);
         });
     });
 }
@@ -689,12 +921,9 @@ fn draw_adsr(ui: &mut Ui, rect: Rect, view: &View) {
             knob(ui, view, &a.release, "Release", color, Destination::None);
         });
     });
-    let corner = Rect::from_min_size(rect.right_top() + vec2(-86.0, 3.0), vec2(82.0, 20.0));
-    ui.allocate_new_ui(egui::UiBuilder::new().id_salt("amp").max_rect(corner), |ui| {
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            toggle(ui, view, &a.amp, "To volume")
-                .on_hover_text("The ADSR shapes the volume, instead of the string");
-        });
+    corner(ui, rect, "ADSR", |ui| {
+        toggle(ui, view, &a.amp, "To volume")
+            .on_hover_text("The ADSR shapes the volume, instead of the string");
     });
 }
 
@@ -709,7 +938,7 @@ fn draw_lfos(ui: &mut Ui, rect: Rect, view: &View, shown: &mut usize) {
 
     panel(ui, rect, "", NEUTRAL, |ui| {
         ui.push_id(titles[index], |ui| {
-            displays::lfo(ui, vec2(252.0, 44.0), lfo.shape.value(), view.lfo_phases[index], color);
+            displays::lfo(ui, vec2(252.0, 44.0), lfo.shape.value().0, view.lfo_phases[index], color);
             ui.horizontal(|ui| {
                 knob(ui, view, &lfo.rate, "Rate", color, rate);
                 ui.vertical(|ui| {
@@ -738,7 +967,7 @@ fn draw_slot(ui: &mut Ui, view: &View, slot: &SlotParams) {
     ui.horizontal(|ui| {
         ui.spacing_mut().interact_size.y = 24.0;
         combo(ui, view, &slot.source, 160.0);
-        amount_bar(ui, view, &slot.amount, vec2(500.0, 24.0), source_color(slot.source.value()));
+        amount_bar(ui, view, &slot.amount, vec2(500.0, 24.0), source_color(slot.source.value().0));
         combo(ui, view, &slot.destination, 180.0);
         let clear = ui.add_sized([24.0, 24.0], egui::Button::new("x").sense(Sense::click()));
         if clear.on_hover_text("Clear").clicked() {

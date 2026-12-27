@@ -1,16 +1,23 @@
 //! Parameters exposed to the host, and state shared with the UI.
 
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use std::sync::{Arc, RwLock};
 
 use atomic_float::AtomicF32;
 use nih_plug::prelude::*;
 use nih_plug_egui::EguiState;
 
-use crate::dsp::{FilterMode, MAX_UNISON, Shape, Tracking};
-use crate::effects::{ChorusSettings, DistortionMode, DistortionSettings};
+use crate::dsp::{FilterMode, MAX_UNISON, Shape, Strings, Tracking};
+use crate::effects::{
+    ChorusSettings, CompressorSettings, DistortionMode, DistortionSettings, EqSettings,
+    ReverbSettings,
+};
+use crate::midi::{MidiSettings, Zone};
 use crate::modulation::{AdsrSettings, Destination, LfoShape, SLOT_COUNT, SOURCE_COUNT, Slot, Source};
-use crate::presets::Preset;
+use crate::neck::{Patch, Sound};
+use crate::presets::{PRESETS, Preset};
+use crate::scale::Scale;
 use crate::synth::{BassSynth, LfoSettings, OscSettings, Settings};
 use crate::user_presets::Values;
 
@@ -18,12 +25,28 @@ pub const EDITOR_SIZE: (u32, u32) = (980, 492);
 
 // ─── Enums ─────────────────────────────────────────────────────────────────
 
+/// An enum used as a parameter. Rust does not let us implement `Enum`, from
+/// nih-plug, on a type of the engine: only on a type of our own.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Choice<T>(pub T);
+
+pub type ChoiceParam<T> = EnumParam<Choice<T>>;
+
+impl<T> Choice<T>
+where
+    Self: Enum,
+{
+    pub fn name(self) -> &'static str {
+        Self::variants()[self.to_index()]
+    }
+}
+
 /// Makes engine enums usable as parameters, without nih-plug in the engine.
 /// The ids are saved in projects, and the positions in the presets of the
 /// player: never change them, and add new variants at the end.
 macro_rules! param_enum {
     ($type:ident { $($variant:ident = $id:literal, $name:literal;)* }) => {
-        impl Enum for $type {
+        impl Enum for Choice<$type> {
             fn variants() -> &'static [&'static str] {
                 &[$($name),*]
             }
@@ -31,11 +54,11 @@ macro_rules! param_enum {
                 Some(&[$($id),*])
             }
             fn to_index(self) -> usize {
-                self as usize
+                self.0 as usize
             }
             fn from_index(index: usize) -> Self {
                 const ALL: &[$type] = &[$($type::$variant),*];
-                ALL.get(index).copied().unwrap_or(ALL[0])
+                Choice(ALL.get(index).copied().unwrap_or(ALL[0]))
             }
         }
     };
@@ -52,6 +75,62 @@ param_enum!(Tracking {
     Fast = "fast", "Fast";
     Normal = "normal", "Normal";
     Tolerant = "tolerant", "Tolerant";
+});
+
+param_enum!(Strings {
+    Four = "4", "4";
+    Five = "5", "5";
+    Six = "6", "6";
+});
+
+param_enum!(Scale {
+    Chromatic = "chroma", "All notes";
+    Major = "major", "Major";
+    Minor = "minor", "Minor";
+    MajorPentatonic = "majpent", "Major pentatonic";
+    MinorPentatonic = "minpent", "Minor pentatonic";
+    Blues = "blues", "Blues";
+    Dorian = "dorian", "Dorian";
+    Phrygian = "phryg", "Phrygian";
+    HarmonicMinor = "harmin", "Harmonic minor";
+});
+
+/// Root of the scale, in semitones from C.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Key {
+    C,
+    Cs,
+    D,
+    Ds,
+    E,
+    F,
+    Fs,
+    G,
+    Gs,
+    A,
+    As,
+    B,
+}
+
+param_enum!(Key {
+    C = "c", "C";
+    Cs = "cs", "C#";
+    D = "d", "D";
+    Ds = "ds", "D#";
+    E = "e", "E";
+    F = "f", "F";
+    Fs = "fs", "F#";
+    G = "g", "G";
+    Gs = "gs", "G#";
+    A = "a", "A";
+    As = "as", "A#";
+    B = "b", "B";
+});
+
+param_enum!(Sound {
+    Current = "current", "This sound";
+    Dry = "dry", "Dry bass";
+    Patch = "patch", "Preset";
 });
 
 param_enum!(FilterMode {
@@ -104,6 +183,7 @@ param_enum!(Destination {
     DistortionMid = "dist-mid", "Dist Mid";
     DistortionHigh = "dist-high", "Dist High";
     ChorusMix = "chorus-mix", "Chorus Mix";
+    ReverbMix = "reverb-mix", "Reverb Mix";
 });
 
 /// LFO rate: free, or locked to the tempo of the project.
@@ -133,19 +213,23 @@ param_enum!(Sync {
 });
 
 impl Sync {
+    /// Length of a cycle.
+    fn beats(self) -> Option<f32> {
+        match self {
+            Sync::Free => None,
+            Sync::Bars2 => Some(8.0),
+            Sync::Bar => Some(4.0),
+            Sync::Half => Some(2.0),
+            Sync::Quarter => Some(1.0),
+            Sync::QuarterTriplet => Some(2.0 / 3.0),
+            Sync::Eighth => Some(0.5),
+            Sync::EighthTriplet => Some(1.0 / 3.0),
+            Sync::Sixteenth => Some(0.25),
+        }
+    }
+
     fn rate_hz(self, free_hz: f32, tempo: f32) -> f32 {
-        let beats = match self {
-            Sync::Free => return free_hz,
-            Sync::Bars2 => 8.0,
-            Sync::Bar => 4.0,
-            Sync::Half => 2.0,
-            Sync::Quarter => 1.0,
-            Sync::QuarterTriplet => 2.0 / 3.0,
-            Sync::Eighth => 0.5,
-            Sync::EighthTriplet => 1.0 / 3.0,
-            Sync::Sixteenth => 0.25,
-        };
-        tempo / 60.0 / beats
+        self.beats().map_or(free_hz, |beats| tempo / 60.0 / beats)
     }
 }
 
@@ -198,12 +282,70 @@ fn decibels(name: &str, default_gain: f32, min_db: f32, max_db: f32) -> FloatPar
     .with_string_to_value(formatters::s2v_f32_gain_to_db())
 }
 
+/// For values kept in decibels, unlike `decibels`.
+fn gain_db(name: &str, default: f32, min: f32, max: f32) -> FloatParam {
+    FloatParam::new(name, default, FloatRange::Linear { min, max })
+        .with_smoother(SmoothingStyle::Linear(20.0))
+        .with_unit(" dB")
+        .with_step_size(0.1)
+}
+
+fn skewed(name: &str, default: f32, min: f32, max: f32) -> FloatParam {
+    let factor = FloatRange::skew_factor(-1.5);
+    FloatParam::new(name, default, FloatRange::Skewed { min, max, factor })
+        .with_smoother(SmoothingStyle::Logarithmic(20.0))
+        .with_step_size(0.01)
+}
+
+fn seconds(name: &str, default: f32, min: f32, max: f32) -> FloatParam {
+    skewed(name, default, min, max).with_unit(" s")
+}
+
+fn ratio(name: &str, default: f32) -> FloatParam {
+    skewed(name, default, 1.0, 20.0)
+        .with_value_to_string(formatters::v2s_compression_ratio(1))
+        .with_string_to_value(formatters::s2v_compression_ratio())
+}
+
+fn quality(name: &str, default: f32) -> FloatParam {
+    skewed(name, default, 0.3, 8.0)
+}
+
+// ─── Reading the parameters ────────────────────────────────────────────────
+
+/// Where to read the settings of a sound.
+enum Reading<'a> {
+    /// The parameters as they are now, after this many samples of smoothing.
+    Live(u32),
+    /// A saved sound: normalized values.
+    Saved(&'a HashMap<ParamPtr, f32>),
+}
+
+impl Reading<'_> {
+    fn get<P: Param>(&self, param: &P) -> P::Plain {
+        match self {
+            Reading::Live(_) => param.modulated_plain_value(),
+            Reading::Saved(values) => {
+                let value = values.get(&param.as_ptr()).copied();
+                param.preview_plain(value.unwrap_or_else(|| param.default_normalized_value()))
+            }
+        }
+    }
+
+    fn smooth(&self, param: &FloatParam) -> f32 {
+        match self {
+            Reading::Live(steps) => param.smoothed.next_step(*steps),
+            Reading::Saved(_) => self.get(param),
+        }
+    }
+}
+
 // ─── Parameter groups ──────────────────────────────────────────────────────
 
 #[derive(Params)]
 pub struct OscParams {
     #[id = "shape"]
-    pub shape: EnumParam<Shape>,
+    pub shape: ChoiceParam<Shape>,
     #[id = "octave"]
     pub octave: IntParam,
     #[id = "semi"]
@@ -224,7 +366,7 @@ impl OscParams {
     fn new(osc: &str, d: &OscSettings) -> Self {
         let name = |param: &str| format!("{osc} {param}");
         Self {
-            shape: EnumParam::new(name("Shape"), d.shape),
+            shape: EnumParam::new(name("Shape"), Choice(d.shape)),
             octave: IntParam::new(name("Octave"), d.octave, IntRange::Linear { min: -2, max: 3 }),
             semitones: IntParam::new(
                 name("Semitones"),
@@ -243,16 +385,16 @@ impl OscParams {
         }
     }
 
-    fn next(&self, steps: u32) -> OscSettings {
+    fn next(&self, from: &Reading) -> OscSettings {
         OscSettings {
-            shape: self.shape.value(),
-            octave: self.octave.value(),
-            semitones: self.semitones.value(),
-            fine_cents: self.fine.smoothed.next_step(steps),
-            unison: self.unison.value() as usize,
-            detune_cents: self.detune.smoothed.next_step(steps),
-            width: self.width.smoothed.next_step(steps),
-            level: self.level.smoothed.next_step(steps),
+            shape: from.get(&self.shape).0,
+            octave: from.get(&self.octave),
+            semitones: from.get(&self.semitones),
+            fine_cents: from.smooth(&self.fine),
+            unison: from.get(&self.unison) as usize,
+            detune_cents: from.smooth(&self.detune),
+            width: from.smooth(&self.width),
+            level: from.smooth(&self.level),
         }
     }
 
@@ -267,7 +409,7 @@ impl OscParams {
             width,
             level,
         } = osc;
-        set(setter, &self.shape, shape);
+        set(setter, &self.shape, Choice(shape));
         set(setter, &self.octave, octave);
         set(setter, &self.semitones, semitones);
         set(setter, &self.fine, fine_cents);
@@ -303,13 +445,13 @@ impl AdsrParams {
         }
     }
 
-    fn next(&self, steps: u32) -> AdsrSettings {
+    fn next(&self, from: &Reading) -> AdsrSettings {
         AdsrSettings {
-            attack_s: self.attack.value() / 1000.0,
-            decay_s: self.decay.value() / 1000.0,
-            sustain: self.sustain.smoothed.next_step(steps),
-            release_s: self.release.value() / 1000.0,
-            amp: self.amp.value(),
+            attack_s: from.get(&self.attack) / 1000.0,
+            decay_s: from.get(&self.decay) / 1000.0,
+            sustain: from.smooth(&self.sustain),
+            release_s: from.get(&self.release) / 1000.0,
+            amp: from.get(&self.amp),
         }
     }
 
@@ -326,11 +468,11 @@ impl AdsrParams {
 #[derive(Params)]
 pub struct LfoParams {
     #[id = "lshape"]
-    pub shape: EnumParam<LfoShape>,
+    pub shape: ChoiceParam<LfoShape>,
     #[id = "lrate"]
     pub rate: FloatParam,
     #[id = "lsync"]
-    pub sync: EnumParam<Sync>,
+    pub sync: ChoiceParam<Sync>,
     #[id = "lretrg"]
     pub retrigger: BoolParam,
 }
@@ -340,7 +482,7 @@ impl LfoParams {
         let name = |param: &str| format!("LFO {number} {param}");
         let factor = FloatRange::skew_factor(-2.0);
         Self {
-            shape: EnumParam::new(name("Shape"), d.shape),
+            shape: EnumParam::new(name("Shape"), Choice(d.shape)),
             rate: FloatParam::new(
                 name("Rate"),
                 d.rate_hz,
@@ -349,24 +491,24 @@ impl LfoParams {
             .with_smoother(SmoothingStyle::Logarithmic(20.0))
             .with_unit(" Hz")
             .with_value_to_string(formatters::v2s_f32_rounded(2)),
-            sync: EnumParam::new(name("Sync"), Sync::Free),
+            sync: EnumParam::new(name("Sync"), Choice(Sync::Free)),
             retrigger: BoolParam::new(name("Retrigger"), d.retrigger),
         }
     }
 
-    fn next(&self, steps: u32, tempo: f32) -> LfoSettings {
+    fn next(&self, from: &Reading, tempo: f32) -> LfoSettings {
         LfoSettings {
-            shape: self.shape.value(),
-            rate_hz: self.sync.value().rate_hz(self.rate.smoothed.next_step(steps), tempo),
-            retrigger: self.retrigger.value(),
+            shape: from.get(&self.shape).0,
+            rate_hz: from.get(&self.sync).0.rate_hz(from.smooth(&self.rate), tempo),
+            retrigger: from.get(&self.retrigger),
         }
     }
 
     fn load(&self, setter: &ParamSetter, lfo: LfoSettings) {
         let LfoSettings { shape, rate_hz, retrigger } = lfo;
-        set(setter, &self.shape, shape);
+        set(setter, &self.shape, Choice(shape));
         set(setter, &self.rate, rate_hz);
-        set(setter, &self.sync, Sync::Free);
+        set(setter, &self.sync, Choice(Sync::Free));
         set(setter, &self.retrigger, retrigger);
     }
 }
@@ -374,9 +516,9 @@ impl LfoParams {
 #[derive(Params)]
 pub struct SlotParams {
     #[id = "msrc"]
-    pub source: EnumParam<Source>,
+    pub source: ChoiceParam<Source>,
     #[id = "mdst"]
-    pub destination: EnumParam<Destination>,
+    pub destination: ChoiceParam<Destination>,
     #[id = "mamt"]
     pub amount: FloatParam,
 }
@@ -385,8 +527,8 @@ impl SlotParams {
     fn new(number: usize, d: &Slot) -> Self {
         let name = |param: &str| format!("Mod {number} {param}");
         Self {
-            source: EnumParam::new(name("Source"), d.source),
-            destination: EnumParam::new(name("Destination"), d.destination),
+            source: EnumParam::new(name("Source"), Choice(d.source)),
+            destination: EnumParam::new(name("Destination"), Choice(d.destination)),
             amount: FloatParam::new(
                 name("Amount"),
                 d.amount,
@@ -401,17 +543,22 @@ impl SlotParams {
 
     /// Current value, without smoothing.
     pub fn slot(&self) -> Slot {
+        self.read(&Reading::Live(1))
+    }
+
+    /// Without smoothing.
+    fn read(&self, from: &Reading) -> Slot {
         Slot {
-            source: self.source.value(),
-            destination: self.destination.value(),
-            amount: self.amount.value(),
+            source: from.get(&self.source).0,
+            destination: from.get(&self.destination).0,
+            amount: from.get(&self.amount),
         }
     }
 
     pub fn load(&self, setter: &ParamSetter, slot: Slot) {
         let Slot { source, destination, amount } = slot;
-        set(setter, &self.source, source);
-        set(setter, &self.destination, destination);
+        set(setter, &self.source, Choice(source));
+        set(setter, &self.destination, Choice(destination));
         set(setter, &self.amount, amount);
     }
 }
@@ -421,7 +568,7 @@ pub struct DistortionParams {
     #[id = "diston"]
     pub on: BoolParam,
     #[id = "dmode"]
-    pub mode: EnumParam<DistortionMode>,
+    pub mode: ChoiceParam<DistortionMode>,
     #[id = "dmid"]
     pub mid: FloatParam,
     #[id = "dhigh"]
@@ -436,7 +583,7 @@ impl DistortionParams {
     fn new(d: &DistortionSettings) -> Self {
         Self {
             on: BoolParam::new("Distortion", d.on),
-            mode: EnumParam::new("Distortion mode", d.mode),
+            mode: EnumParam::new("Distortion mode", Choice(d.mode)),
             mid: percent("Distortion mid", d.mid),
             high: percent("Distortion high", d.high),
             // The ranges do not overlap: the mid band always exists.
@@ -445,25 +592,161 @@ impl DistortionParams {
         }
     }
 
-    fn next(&self, steps: u32) -> DistortionSettings {
+    fn next(&self, from: &Reading) -> DistortionSettings {
         DistortionSettings {
-            on: self.on.value(),
-            mode: self.mode.value(),
-            mid: self.mid.smoothed.next_step(steps),
-            high: self.high.smoothed.next_step(steps),
-            low_split_hz: self.low_split.smoothed.next_step(steps),
-            high_split_hz: self.high_split.smoothed.next_step(steps),
+            on: from.get(&self.on),
+            mode: from.get(&self.mode).0,
+            mid: from.smooth(&self.mid),
+            high: from.smooth(&self.high),
+            low_split_hz: from.smooth(&self.low_split),
+            high_split_hz: from.smooth(&self.high_split),
         }
     }
 
     fn load(&self, setter: &ParamSetter, distortion: DistortionSettings) {
         let DistortionSettings { on, mode, mid, high, low_split_hz, high_split_hz } = distortion;
         set(setter, &self.on, on);
-        set(setter, &self.mode, mode);
+        set(setter, &self.mode, Choice(mode));
         set(setter, &self.mid, mid);
         set(setter, &self.high, high);
         set(setter, &self.low_split, low_split_hz);
         set(setter, &self.high_split, high_split_hz);
+    }
+}
+
+#[derive(Params)]
+pub struct CompressorParams {
+    #[id = "cmpon"]
+    pub on: BoolParam,
+    #[id = "cmpthr"]
+    pub threshold: FloatParam,
+    #[id = "cmprat"]
+    pub ratio: FloatParam,
+    #[id = "cmpatk"]
+    pub attack: FloatParam,
+    #[id = "cmprel"]
+    pub release: FloatParam,
+    #[id = "cmpgn"]
+    pub makeup: FloatParam,
+}
+
+impl CompressorParams {
+    fn new(d: &CompressorSettings) -> Self {
+        Self {
+            on: BoolParam::new("Compressor", d.on),
+            threshold: gain_db("Compressor threshold", d.threshold_db, -48.0, 0.0),
+            ratio: ratio("Compressor ratio", d.ratio),
+            attack: milliseconds("Compressor attack", d.attack_s, 100.0),
+            release: milliseconds("Compressor release", d.release_s, 1000.0),
+            makeup: gain_db("Compressor gain", d.makeup_db, 0.0, 24.0),
+        }
+    }
+
+    fn next(&self, from: &Reading) -> CompressorSettings {
+        CompressorSettings {
+            on: from.get(&self.on),
+            threshold_db: from.smooth(&self.threshold),
+            ratio: from.smooth(&self.ratio),
+            attack_s: from.get(&self.attack) / 1000.0,
+            release_s: from.get(&self.release) / 1000.0,
+            makeup_db: from.smooth(&self.makeup),
+        }
+    }
+
+    /// As set now, for display.
+    pub fn settings(&self) -> CompressorSettings {
+        CompressorSettings {
+            on: self.on.value(),
+            threshold_db: self.threshold.value(),
+            ratio: self.ratio.value(),
+            attack_s: self.attack.value() / 1000.0,
+            release_s: self.release.value() / 1000.0,
+            makeup_db: self.makeup.value(),
+        }
+    }
+
+    fn load(&self, setter: &ParamSetter, compressor: CompressorSettings) {
+        let CompressorSettings { on, threshold_db, ratio, attack_s, release_s, makeup_db } = compressor;
+        set(setter, &self.on, on);
+        set(setter, &self.threshold, threshold_db);
+        set(setter, &self.ratio, ratio);
+        set(setter, &self.attack, attack_s * 1000.0);
+        set(setter, &self.release, release_s * 1000.0);
+        set(setter, &self.makeup, makeup_db);
+    }
+}
+
+#[derive(Params)]
+pub struct EqParams {
+    #[id = "eqon"]
+    pub on: BoolParam,
+    #[id = "eqlhz"]
+    pub low_freq: FloatParam,
+    #[id = "eqldb"]
+    pub low_gain: FloatParam,
+    #[id = "eqmhz"]
+    pub mid_freq: FloatParam,
+    #[id = "eqmdb"]
+    pub mid_gain: FloatParam,
+    #[id = "eqmq"]
+    pub mid_q: FloatParam,
+    #[id = "eqhhz"]
+    pub high_freq: FloatParam,
+    #[id = "eqhdb"]
+    pub high_gain: FloatParam,
+}
+
+impl EqParams {
+    fn new(d: &EqSettings) -> Self {
+        Self {
+            on: BoolParam::new("EQ", d.on),
+            low_freq: hertz("EQ low frequency", d.low_hz, 40.0, 400.0),
+            low_gain: gain_db("EQ low gain", d.low_db, -15.0, 15.0),
+            mid_freq: hertz("EQ mid frequency", d.mid_hz, 150.0, 6000.0),
+            mid_gain: gain_db("EQ mid gain", d.mid_db, -15.0, 15.0),
+            mid_q: quality("EQ mid width", d.mid_q),
+            high_freq: hertz("EQ high frequency", d.high_hz, 1500.0, 12_000.0),
+            high_gain: gain_db("EQ high gain", d.high_db, -15.0, 15.0),
+        }
+    }
+
+    fn next(&self, from: &Reading) -> EqSettings {
+        EqSettings {
+            on: from.get(&self.on),
+            low_hz: from.smooth(&self.low_freq),
+            low_db: from.smooth(&self.low_gain),
+            mid_hz: from.smooth(&self.mid_freq),
+            mid_db: from.smooth(&self.mid_gain),
+            mid_q: from.smooth(&self.mid_q),
+            high_hz: from.smooth(&self.high_freq),
+            high_db: from.smooth(&self.high_gain),
+        }
+    }
+
+    /// As set now, for display.
+    pub fn settings(&self) -> EqSettings {
+        EqSettings {
+            on: self.on.value(),
+            low_hz: self.low_freq.value(),
+            low_db: self.low_gain.value(),
+            mid_hz: self.mid_freq.value(),
+            mid_db: self.mid_gain.value(),
+            mid_q: self.mid_q.value(),
+            high_hz: self.high_freq.value(),
+            high_db: self.high_gain.value(),
+        }
+    }
+
+    fn load(&self, setter: &ParamSetter, eq: EqSettings) {
+        let EqSettings { on, low_hz, low_db, mid_hz, mid_db, mid_q, high_hz, high_db } = eq;
+        set(setter, &self.on, on);
+        set(setter, &self.low_freq, low_hz);
+        set(setter, &self.low_gain, low_db);
+        set(setter, &self.mid_freq, mid_hz);
+        set(setter, &self.mid_gain, mid_db);
+        set(setter, &self.mid_q, mid_q);
+        set(setter, &self.high_freq, high_hz);
+        set(setter, &self.high_gain, high_db);
     }
 }
 
@@ -496,12 +779,12 @@ impl ChorusParams {
         }
     }
 
-    fn next(&self, steps: u32) -> ChorusSettings {
+    fn next(&self, from: &Reading) -> ChorusSettings {
         ChorusSettings {
-            on: self.on.value(),
-            rate_hz: self.rate.value(),
-            depth: self.depth.smoothed.next_step(steps),
-            mix: self.mix.smoothed.next_step(steps),
+            on: from.get(&self.on),
+            rate_hz: from.get(&self.rate),
+            depth: from.smooth(&self.depth),
+            mix: from.smooth(&self.mix),
         }
     }
 
@@ -511,6 +794,189 @@ impl ChorusParams {
         set(setter, &self.rate, rate_hz);
         set(setter, &self.depth, depth);
         set(setter, &self.mix, mix);
+    }
+}
+
+#[derive(Params)]
+pub struct ReverbParams {
+    #[id = "revon"]
+    pub on: BoolParam,
+    #[id = "revdec"]
+    pub decay: FloatParam,
+    #[id = "revdmp"]
+    pub damp: FloatParam,
+    #[id = "revcut"]
+    pub low_cut: FloatParam,
+    #[id = "revmix"]
+    pub mix: FloatParam,
+}
+
+impl ReverbParams {
+    fn new(d: &ReverbSettings) -> Self {
+        Self {
+            on: BoolParam::new("Reverb", d.on),
+            decay: seconds("Reverb decay", d.decay_s, 0.2, 10.0),
+            damp: hertz("Reverb damping", d.damp_hz, 500.0, 16_000.0),
+            low_cut: hertz("Reverb low cut", d.low_cut_hz, 20.0, 1000.0),
+            mix: percent("Reverb mix", d.mix),
+        }
+    }
+
+    fn next(&self, from: &Reading) -> ReverbSettings {
+        ReverbSettings {
+            on: from.get(&self.on),
+            decay_s: from.smooth(&self.decay),
+            damp_hz: from.smooth(&self.damp),
+            low_cut_hz: from.smooth(&self.low_cut),
+            mix: from.smooth(&self.mix),
+        }
+    }
+
+    fn load(&self, setter: &ParamSetter, reverb: ReverbSettings) {
+        let ReverbSettings { on, decay_s, damp_hz, low_cut_hz, mix } = reverb;
+        set(setter, &self.on, on);
+        set(setter, &self.decay, decay_s);
+        set(setter, &self.damp, damp_hz);
+        set(setter, &self.low_cut, low_cut_hz);
+        set(setter, &self.mix, mix);
+    }
+}
+
+#[derive(Params)]
+pub struct MidiParams {
+    #[id = "midi"]
+    pub on: BoolParam,
+    /// Of the whole neck, or of its low part when it is split.
+    #[id = "midch"]
+    pub channel: IntParam,
+    #[id = "midoct"]
+    pub octave: IntParam,
+    #[id = "midch2"]
+    pub high_channel: IntParam,
+    #[id = "midoc2"]
+    pub high_octave: IntParam,
+    #[id = "midbnd"]
+    pub bend: BoolParam,
+    #[id = "midrng"]
+    pub bend_range: IntParam,
+    #[id = "midvel"]
+    pub velocity: FloatParam,
+}
+
+impl Default for MidiParams {
+    fn default() -> Self {
+        let channel = |name: &str, default| {
+            IntParam::new(name, default, IntRange::Linear { min: 1, max: 16 })
+        };
+        let octave =
+            |name: &str| IntParam::new(name, 0, IntRange::Linear { min: -3, max: 4 });
+        Self {
+            on: BoolParam::new("MIDI out", false),
+            channel: channel("MIDI channel", 1),
+            octave: octave("MIDI octave"),
+            high_channel: channel("MIDI high channel", 2),
+            high_octave: octave("MIDI high octave"),
+            bend: BoolParam::new("MIDI pitch bend", false),
+            bend_range: IntParam::new(
+                "MIDI bend range",
+                2,
+                IntRange::Linear { min: 1, max: 48 },
+            )
+            .with_unit(" st"),
+            velocity: percent("MIDI velocity", 1.0),
+        }
+    }
+}
+
+impl MidiParams {
+    /// `split` is the first note of the high part of the neck.
+    pub fn settings(&self, split: Option<i32>) -> MidiSettings {
+        let zone = |channel: &IntParam, octave: &IntParam| Zone {
+            channel: (channel.value() - 1) as u8,
+            octave: octave.value(),
+        };
+        let high = zone(&self.high_channel, &self.high_octave);
+        MidiSettings {
+            low: zone(&self.channel, &self.octave),
+            split: split.map(|note| (note as u8, high)),
+            bend_range: self.bend.value().then(|| self.bend_range.value() as f32),
+            velocity: self.velocity.value(),
+        }
+    }
+}
+
+/// Name of a preset, and its values. No value for a factory preset.
+pub type SavedPatch = (String, Values);
+
+/// What a part of the neck plays, when it is split.
+#[derive(Params)]
+pub struct PartParams {
+    #[id = "psound"]
+    pub sound: ChoiceParam<Sound>,
+    /// Copied in the project, which keeps its sound if the preset changes.
+    #[persist = "part-patch"]
+    pub saved: RwLock<SavedPatch>,
+    /// The same, ready for the audio thread, and how many times it changed.
+    ready: RwLock<Patch>,
+    version: AtomicU32,
+}
+
+impl PartParams {
+    fn new(name: &str) -> Self {
+        Self {
+            sound: EnumParam::new(format!("{name} notes sound"), Choice(Sound::Current)),
+            saved: RwLock::new((PRESETS[0].name.to_string(), Values::new())),
+            ready: RwLock::new(Patch::from(&PRESETS[0])),
+            version: AtomicU32::new(0),
+        }
+    }
+
+    /// Copies the patch into `patch` if it changed since `version`. Never
+    /// waits: if it is being written, the next call will get it.
+    pub fn update(&self, patch: &mut Patch, version: &mut u32) {
+        let latest = self.version.load(Ordering::Acquire);
+        if latest != *version
+            && let Ok(ready) = self.ready.try_read()
+        {
+            *patch = *ready;
+            *version = latest;
+        }
+    }
+}
+
+#[derive(Params)]
+pub struct NeckParams {
+    // The ids date from when only the MIDI output was split.
+    #[id = "midspl"]
+    pub split: BoolParam,
+    /// First note of the high part.
+    #[id = "midnot"]
+    pub split_note: IntParam,
+    /// Low, then high.
+    #[nested(array, group = "Part")]
+    pub parts: [PartParams; 2],
+}
+
+impl Default for NeckParams {
+    fn default() -> Self {
+        Self {
+            split: BoolParam::new("Neck split", false),
+            split_note: IntParam::new(
+                "Neck split note",
+                40,
+                // From the low B of a 5-string to the last fret of a high C.
+                IntRange::Linear { min: 24, max: 72 },
+            )
+            .with_value_to_string(formatters::v2s_i32_note_formatter())
+            .with_string_to_value(formatters::s2v_i32_note_formatter()),
+            parts: ["Low", "High"].map(PartParams::new),
+        }
+    }
+}
+
+impl NeckParams {
+    pub fn split_at(&self) -> Option<i32> {
+        self.split.value().then(|| self.split_note.value())
     }
 }
 
@@ -533,11 +999,17 @@ pub struct SynthParams {
     #[id = "repeat"]
     pub repeat: FloatParam,
     #[id = "track"]
-    pub tracking: EnumParam<Tracking>,
+    pub tracking: ChoiceParam<Tracking>,
+    #[id = "string"]
+    pub strings: ChoiceParam<Strings>,
     #[id = "glide"]
     pub glide: FloatParam,
     #[id = "snap"]
     pub snap: BoolParam,
+    #[id = "scale"]
+    pub scale: ChoiceParam<Scale>,
+    #[id = "key"]
+    pub key: ChoiceParam<Key>,
 
     // No prefix for A: keeps the ids of the single-oscillator version.
     #[nested(group = "Oscillator A")]
@@ -558,7 +1030,7 @@ pub struct SynthParams {
     #[id = "drive"]
     pub drive: FloatParam,
     #[id = "fmode"]
-    pub filter_mode: EnumParam<FilterMode>,
+    pub filter_mode: ChoiceParam<FilterMode>,
     #[id = "cutoff"]
     pub cutoff: FloatParam,
     #[id = "reso"]
@@ -568,8 +1040,14 @@ pub struct SynthParams {
 
     #[nested(group = "Distortion")]
     pub distortion: DistortionParams,
+    #[nested(group = "Compressor")]
+    pub compressor: CompressorParams,
+    #[nested(group = "EQ")]
+    pub eq: EqParams,
     #[nested(group = "Chorus")]
     pub chorus: ChorusParams,
+    #[nested(group = "Reverb")]
+    pub reverb: ReverbParams,
 
     #[id = "envatk"]
     pub env_attack: FloatParam,
@@ -589,12 +1067,10 @@ pub struct SynthParams {
     #[id = "dry"]
     pub dry_level: FloatParam,
 
-    #[id = "midi"]
-    pub midi_out: BoolParam,
-    #[id = "midoct"]
-    pub midi_octave: IntParam,
-    #[id = "midbnd"]
-    pub midi_bend: BoolParam,
+    #[nested(group = "Neck")]
+    pub neck: NeckParams,
+    #[nested(group = "MIDI")]
+    pub midi: MidiParams,
 }
 
 impl Default for SynthParams {
@@ -607,9 +1083,12 @@ impl Default for SynthParams {
             sensitivity: decibels("Sensitivity", d.sensitivity, -12.0, 30.0),
             gate: decibels("Gate", d.gate, -60.0, -10.0),
             repeat: percent("Repeat sensitivity", d.repeat),
-            tracking: EnumParam::new("Tracking", d.tracking),
+            tracking: EnumParam::new("Tracking", Choice(d.tracking)),
+            strings: EnumParam::new("Strings", Choice(d.strings)),
             glide: milliseconds("Glide", d.glide_s, 500.0),
             snap: BoolParam::new("Snap to semitone", d.snap),
+            scale: EnumParam::new("Scale", Choice(d.scale)),
+            key: EnumParam::new("Key", Choice::<Key>::from_index(d.key as usize)),
 
             osc_a: OscParams::new("A", &d.osc_a),
             osc_b: OscParams::new("B", &d.osc_b),
@@ -624,13 +1103,16 @@ impl Default for SynthParams {
             noise: percent("Noise", d.noise),
 
             drive: percent("Drive", d.drive),
-            filter_mode: EnumParam::new("Filter mode", d.filter_mode),
+            filter_mode: EnumParam::new("Filter mode", Choice(d.filter_mode)),
             cutoff: hertz("Cutoff", d.cutoff_hz, 40.0, 12_000.0),
             resonance: percent("Resonance", d.resonance),
             env_amount: percent("Touch > filter", d.env_amount),
 
             distortion: DistortionParams::new(&d.distortion),
+            compressor: CompressorParams::new(&d.compressor),
+            eq: EqParams::new(&d.eq),
             chorus: ChorusParams::new(&d.chorus),
+            reverb: ReverbParams::new(&d.reverb),
 
             env_attack: milliseconds("Follower attack", d.env_attack_s, 1000.0),
             env_release: milliseconds("Follower release", d.env_release_s, 3000.0),
@@ -643,9 +1125,8 @@ impl Default for SynthParams {
             // Some dry signal hides the time the tracker needs to lock.
             dry_level: percent("Dry level", 0.3),
 
-            midi_out: BoolParam::new("MIDI out", false),
-            midi_octave: IntParam::new("MIDI octave", 0, IntRange::Linear { min: -3, max: 4 }),
-            midi_bend: BoolParam::new("MIDI pitch bend", false),
+            neck: NeckParams::default(),
+            midi: MidiParams::default(),
         }
     }
 }
@@ -659,8 +1140,10 @@ fn set<P: Param>(setter: &ParamSetter, param: &P, value: P::Plain) {
 }
 
 /// Depend on the bass, the player or the routing: not part of a preset.
-const NOT_IN_PRESETS: [&str; 8] =
-    ["sens", "gate", "repeat", "track", "dry", "midi", "midoct", "midbnd"];
+const NOT_IN_PRESETS: [&str; 20] = [
+    "sens", "gate", "repeat", "track", "string", "dry", "midi", "midch", "midoct", "midspl", "midnot",
+    "psound_1", "psound_2", "midch2", "midoc2", "midbnd", "midrng", "midvel", "scale", "key",
+];
 
 impl SynthParams {
     fn sound_params(&self) -> impl Iterator<Item = (String, ParamPtr)> {
@@ -695,6 +1178,40 @@ impl SynthParams {
             .collect()
     }
 
+    fn patch(&self, (name, values): &SavedPatch) -> Patch {
+        if values.is_empty() {
+            let preset = PRESETS.iter().find(|preset| preset.name == name);
+            return Patch::from(preset.unwrap_or(&PRESETS[0]));
+        }
+        let values = self.normalized(values).into_iter().collect();
+        let from = Reading::Saved(&values);
+        Patch {
+            settings: self.read(&from, 120.0),
+            synth_level: from.get(&self.synth_level),
+            lfo_beats: std::array::from_fn(|i| from.get(&self.lfos[i].sync).0.beats()),
+        }
+    }
+
+    /// Makes the saved patches of the neck ready to play, after a project is
+    /// loaded. Not for the audio thread.
+    pub fn prepare_parts(&self) {
+        for part in &self.neck.parts {
+            if let (Ok(saved), Ok(mut ready)) = (part.saved.read(), part.ready.write()) {
+                *ready = self.patch(&saved);
+                part.version.fetch_add(1, Ordering::Release);
+            }
+        }
+    }
+
+    /// Plays a preset on a part of the neck. UI thread only.
+    pub fn set_part_patch(&self, setter: &ParamSetter, part: &PartParams, saved: SavedPatch) {
+        if let Ok(mut current) = part.saved.write() {
+            *current = saved;
+        }
+        self.prepare_parts();
+        set(setter, &part.sound, Choice(Sound::Patch));
+    }
+
     /// UI thread only.
     pub fn load_sound(&self, setter: &ParamSetter, name: &str, sound: &Values) {
         for (param, value) in self.normalized(sound) {
@@ -721,8 +1238,11 @@ impl SynthParams {
             gate: _,
             repeat: _,
             tracking: _,
+            strings: _,
             glide_s,
             snap,
+            scale: _,
+            key: _,
             osc_a,
             osc_b,
             fm,
@@ -736,7 +1256,10 @@ impl SynthParams {
             resonance,
             env_amount,
             distortion,
+            compressor,
+            eq,
             chorus,
+            reverb,
             env_attack_s,
             env_release_s,
             adsr,
@@ -754,12 +1277,15 @@ impl SynthParams {
         set(setter, &self.sub_direct, sub_direct);
         set(setter, &self.noise, noise);
         set(setter, &self.drive, drive);
-        set(setter, &self.filter_mode, filter_mode);
+        set(setter, &self.filter_mode, Choice(filter_mode));
         set(setter, &self.cutoff, cutoff_hz);
         set(setter, &self.resonance, resonance);
         set(setter, &self.env_amount, env_amount);
         self.distortion.load(setter, distortion);
+        self.compressor.load(setter, compressor);
+        self.eq.load(setter, eq);
         self.chorus.load(setter, chorus);
+        self.reverb.load(setter, reverb);
         set(setter, &self.env_attack, env_attack_s * 1000.0);
         set(setter, &self.env_release, env_release_s * 1000.0);
         self.adsr.load(setter, adsr);
@@ -797,37 +1323,46 @@ impl SynthParams {
     /// Advances the smoothers by `steps` samples. Audio thread only.
     pub fn next_settings(&self, steps: u32, tempo: f32) -> Settings {
         // Smoothers do not accept a step of zero.
-        let steps = steps.max(1);
+        self.read(&Reading::Live(steps.max(1)), tempo)
+    }
+
+    fn read(&self, from: &Reading, tempo: f32) -> Settings {
         Settings {
-            sensitivity: self.sensitivity.smoothed.next_step(steps),
-            gate: self.gate.smoothed.next_step(steps),
-            repeat: self.repeat.value(),
-            tracking: self.tracking.value(),
-            glide_s: self.glide.value() / 1000.0,
-            snap: self.snap.value(),
-            osc_a: self.osc_a.next(steps),
-            osc_b: self.osc_b.next(steps),
-            fm: self.fm.smoothed.next_step(steps),
-            sub: self.sub.smoothed.next_step(steps),
-            sub_octave: self.sub_octave.value(),
-            sub_direct: self.sub_direct.value(),
-            noise: self.noise.smoothed.next_step(steps),
-            drive: self.drive.smoothed.next_step(steps),
-            filter_mode: self.filter_mode.value(),
-            cutoff_hz: self.cutoff.smoothed.next_step(steps),
-            resonance: self.resonance.smoothed.next_step(steps),
-            env_amount: self.env_amount.smoothed.next_step(steps),
-            distortion: self.distortion.next(steps),
-            chorus: self.chorus.next(steps),
-            env_attack_s: self.env_attack.value() / 1000.0,
-            env_release_s: self.env_release.value() / 1000.0,
-            adsr: self.adsr.next(steps),
-            lfos: std::array::from_fn(|i| self.lfos[i].next(steps, tempo)),
+            sensitivity: from.smooth(&self.sensitivity),
+            gate: from.smooth(&self.gate),
+            repeat: from.get(&self.repeat),
+            tracking: from.get(&self.tracking).0,
+            strings: from.get(&self.strings).0,
+            glide_s: from.get(&self.glide) / 1000.0,
+            snap: from.get(&self.snap),
+            scale: from.get(&self.scale).0,
+            key: from.get(&self.key).0 as i32,
+            osc_a: self.osc_a.next(from),
+            osc_b: self.osc_b.next(from),
+            fm: from.smooth(&self.fm),
+            sub: from.smooth(&self.sub),
+            sub_octave: from.get(&self.sub_octave),
+            sub_direct: from.get(&self.sub_direct),
+            noise: from.smooth(&self.noise),
+            drive: from.smooth(&self.drive),
+            filter_mode: from.get(&self.filter_mode).0,
+            cutoff_hz: from.smooth(&self.cutoff),
+            resonance: from.smooth(&self.resonance),
+            env_amount: from.smooth(&self.env_amount),
+            distortion: self.distortion.next(from),
+            compressor: self.compressor.next(from),
+            eq: self.eq.next(from),
+            chorus: self.chorus.next(from),
+            reverb: self.reverb.next(from),
+            env_attack_s: from.get(&self.env_attack) / 1000.0,
+            env_release_s: from.get(&self.env_release) / 1000.0,
+            adsr: self.adsr.next(from),
+            lfos: std::array::from_fn(|i| self.lfos[i].next(from, tempo)),
             mods: std::array::from_fn(|i| Slot {
-                amount: self.mods[i].amount.smoothed.next_step(steps),
-                ..self.mods[i].slot()
+                amount: from.smooth(&self.mods[i].amount),
+                ..self.mods[i].read(from)
             }),
-            dynamics: self.dynamics.smoothed.next_step(steps),
+            dynamics: from.smooth(&self.dynamics),
         }
     }
 }
@@ -840,6 +1375,8 @@ pub struct SynthStatus {
     pub midi_note: AtomicI32,
     pub level: AtomicF32,
     pub cutoff_hz: AtomicF32,
+    /// Gain of the compressor, 0 or negative.
+    pub compression_db: AtomicF32,
     pub lfo_phases: [AtomicF32; 2],
     /// Indexed by `Source`.
     pub sources: [AtomicF32; SOURCE_COUNT],
@@ -851,6 +1388,7 @@ impl Default for SynthStatus {
             midi_note: AtomicI32::new(i32::MIN),
             level: AtomicF32::new(0.0),
             cutoff_hz: AtomicF32::new(0.0),
+            compression_db: AtomicF32::new(0.0),
             lfo_phases: Default::default(),
             sources: Default::default(),
         }
@@ -863,6 +1401,7 @@ impl SynthStatus {
         self.midi_note.store(note, Ordering::Relaxed);
         self.level.store(synth.level(), Ordering::Relaxed);
         self.cutoff_hz.store(synth.cutoff_hz(), Ordering::Relaxed);
+        self.compression_db.store(synth.compression_db(), Ordering::Relaxed);
         for (shared, phase) in self.lfo_phases.iter().zip(synth.lfo_phases()) {
             shared.store(phase, Ordering::Relaxed);
         }
@@ -876,7 +1415,6 @@ impl SynthStatus {
 mod tests {
     use super::*;
     use crate::modulation::DESTINATION_COUNT;
-    use crate::presets::PRESETS;
 
     /// The host would silently clamp a preset value outside of its range.
     #[test]
@@ -921,6 +1459,22 @@ mod tests {
                 (&p.distortion.high, s.distortion.high),
                 (&p.distortion.low_split, s.distortion.low_split_hz),
                 (&p.distortion.high_split, s.distortion.high_split_hz),
+                (&p.compressor.threshold, s.compressor.threshold_db),
+                (&p.compressor.ratio, s.compressor.ratio),
+                (&p.compressor.attack, s.compressor.attack_s * 1000.0),
+                (&p.compressor.release, s.compressor.release_s * 1000.0),
+                (&p.compressor.makeup, s.compressor.makeup_db),
+                (&p.eq.low_freq, s.eq.low_hz),
+                (&p.eq.low_gain, s.eq.low_db),
+                (&p.eq.mid_freq, s.eq.mid_hz),
+                (&p.eq.mid_gain, s.eq.mid_db),
+                (&p.eq.mid_q, s.eq.mid_q),
+                (&p.eq.high_freq, s.eq.high_hz),
+                (&p.eq.high_gain, s.eq.high_db),
+                (&p.reverb.decay, s.reverb.decay_s),
+                (&p.reverb.damp, s.reverb.damp_hz),
+                (&p.reverb.low_cut, s.reverb.low_cut_hz),
+                (&p.reverb.mix, s.reverb.mix),
                 (&p.chorus.rate, s.chorus.rate_hz),
                 (&p.chorus.depth, s.chorus.depth),
                 (&p.chorus.mix, s.chorus.mix),
@@ -951,16 +1505,20 @@ mod tests {
                 assert_eq!(T::from_index(i).to_index(), i);
             }
         }
-        check::<Shape>();
-        check::<FilterMode>();
-        check::<Tracking>();
-        check::<DistortionMode>();
-        check::<LfoShape>();
-        check::<Source>();
-        check::<Destination>();
-        check::<Sync>();
-        assert_eq!(Source::variants().len(), SOURCE_COUNT);
-        assert_eq!(Destination::variants().len(), DESTINATION_COUNT);
+        check::<Choice<Shape>>();
+        check::<Choice<FilterMode>>();
+        check::<Choice<Tracking>>();
+        check::<Choice<Strings>>();
+        check::<Choice<Scale>>();
+        check::<Choice<Key>>();
+        check::<Choice<Sound>>();
+        check::<Choice<DistortionMode>>();
+        check::<Choice<LfoShape>>();
+        check::<Choice<Source>>();
+        check::<Choice<Destination>>();
+        check::<Choice<Sync>>();
+        assert_eq!(Choice::<Source>::variants().len(), SOURCE_COUNT);
+        assert_eq!(Choice::<Destination>::variants().len(), DESTINATION_COUNT);
     }
 
     /// Projects saved with the first version must keep their settings.
@@ -1014,6 +1572,57 @@ mod tests {
         for ((_, value), (_, default)) in p.normalized(&sound).iter().zip(&defaults) {
             assert!((0.0..=1.0).contains(value));
             assert!((0.0..=1.0).contains(default));
+        }
+    }
+
+    #[test]
+    fn a_saved_sound_can_be_played_on_a_part_of_the_neck() {
+        let p = SynthParams::default();
+        let mut sound = p.sound();
+        for (id, value) in [
+            ("cutoff", 1234.0),
+            ("shape", 2.0),
+            ("revon", 1.0),
+            ("revdec", 4.0),
+            ("glide", 80.0),
+            ("synth", 0.4),
+            ("lsync_2", 6.0),
+            ("msrc_1", 2.0),
+        ] {
+            assert!(sound.insert(id.to_string(), value).is_some(), "{id} is not saved");
+        }
+        let near = |a: f32, b: f32| assert!((a - b).abs() < 0.002 * b, "{a} {b}");
+        let patch = p.patch(&("Mine".to_string(), sound));
+        near(patch.settings.cutoff_hz, 1234.0);
+        near(patch.settings.reverb.decay_s, 4.0);
+        near(patch.settings.glide_s, 0.08);
+        near(patch.synth_level, 0.4);
+        assert!(patch.settings.reverb.on);
+        assert_eq!(patch.settings.osc_a.shape, Shape::Triangle);
+        assert_eq!(patch.settings.mods[0].source, Source::Lfo1);
+        assert_eq!(patch.lfo_beats, [None, Some(0.5)]);
+        // The knobs did not move.
+        near(p.cutoff.value(), Settings::DEFAULT.cutoff_hz);
+
+        let factory = p.patch(&("Reese".to_string(), Values::new()));
+        assert_eq!(factory.settings.cutoff_hz, 420.0);
+    }
+
+    #[test]
+    fn the_project_keeps_the_patch_of_each_part() {
+        let p = SynthParams::default();
+        for (part, name) in p.neck.parts.iter().zip(["Reese", "Funk"]) {
+            *part.saved.write().unwrap() = (name.to_string(), Values::new());
+        }
+        let restored = SynthParams::default();
+        restored.deserialize_fields(&p.serialize_fields());
+        restored.prepare_parts();
+        for (part, name) in restored.neck.parts.iter().zip(["Reese", "Funk"]) {
+            let (mut patch, mut version) = (Patch::from(&PRESETS[0]), 0);
+            part.update(&mut patch, &mut version);
+            let expected = PRESETS.iter().find(|preset| preset.name == name).unwrap();
+            assert_eq!(patch.settings.cutoff_hz, expected.settings.cutoff_hz, "{name}");
+            assert_eq!(version, 1);
         }
     }
 }

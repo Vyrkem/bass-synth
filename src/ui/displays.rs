@@ -3,12 +3,12 @@
 use std::collections::VecDeque;
 
 use nih_plug::prelude::{FloatParam, Param};
-use nih_plug_egui::egui::{self, Color32, PointerButton, Pos2, Rect, Sense, Stroke, Ui, Vec2, pos2};
+use nih_plug_egui::egui::{self, Align2, Color32, FontId, PointerButton, Pos2, Rect, Sense, Stroke, Ui, Vec2, pos2};
 
-use super::{HISTORY, INSET, LINE, View, source_color};
+use super::{DIM, HISTORY, INSET, LINE, TEXT, View, note_name, source_color};
 use crate::dsp::FilterMode;
 use crate::modulation::{Destination, LfoShape, Source};
-use crate::params::{AdsrParams, ChorusParams, OscParams};
+use crate::params::{AdsrParams, ChorusParams, EqParams, OscParams, ReverbParams};
 
 fn screen(ui: &mut Ui, size: Vec2, sense: Sense) -> (Rect, egui::Response) {
     let (rect, response) = ui.allocate_exact_size(size, sense);
@@ -35,12 +35,12 @@ fn plot(ui: &Ui, rect: Rect, stroke: Stroke, f: impl Fn(f32) -> f32) {
 pub fn oscillator(ui: &mut Ui, size: Vec2, view: &View, osc: &OscParams, is_a: bool, color: Color32) {
     let (rect, _) = screen(ui, size, Sense::hover());
     let p = view.params;
-    let shape = osc.shape.value();
+    let shape = osc.shape.value().0;
     let note = |o: &OscParams| (12 * o.octave.value() + o.semitones.value()) as f32;
 
     let fm = if is_a { view.live(&p.fm, Destination::Fm) } else { 0.0 };
     let ratio = ((note(&p.osc_b) - note(&p.osc_a)) / 12.0).exp2();
-    let modulator = p.osc_b.shape.value();
+    let modulator = p.osc_b.shape.value().0;
     let wave = |x: f32, offset: f32| {
         let t = 2.0 * x;
         let modulated = t + offset + fm * fm * modulator.value((t * ratio).fract(), 0.0);
@@ -76,13 +76,95 @@ pub fn distortion(ui: &mut Ui, size: Vec2, view: &View, color: Color32) {
     ui.painter().hline(rect.x_range(), rect.center().y, Stroke::new(1.0_f32, LINE));
     ui.painter().vline(rect.center().x, rect.y_range(), Stroke::new(1.0_f32, LINE));
     let curve = |amount: f32, stroke: Stroke| {
-        let mode = d.mode.value();
+        let mode = d.mode.value().0;
         plot(ui, rect, stroke, |x| mode.shape(2.0 * x - 1.0, amount));
     };
     let high = view.live(&d.high, Destination::DistortionHigh);
     let mid = view.live(&d.mid, Destination::DistortionMid);
     curve(high, Stroke::new(1.2_f32, color.gamma_multiply(0.45)));
     curve(mid, Stroke::new(1.8_f32, color));
+}
+
+/// Output level against input level, both from -60 to 0 dB. The bar on the
+/// right is how much the sound is being turned down.
+pub fn compressor(ui: &mut Ui, size: Vec2, view: &View, color: Color32) {
+    const RANGE_DB: f32 = 60.0;
+    let (rect, _) = screen(ui, size, Sense::hover());
+    let settings = view.params.compressor.settings();
+    let color = if settings.on { color } else { color.gamma_multiply(0.4) };
+    let curve = Rect::from_min_max(rect.min, pos2(rect.right() - 12.0, rect.bottom()));
+    let line = |stroke: Stroke, gain_db: &dyn Fn(f32) -> f32| {
+        plot(ui, curve, stroke, |x| {
+            let level_db = (x - 1.0) * RANGE_DB;
+            1.0 + 2.0 * (level_db + gain_db(level_db)) / RANGE_DB
+        });
+    };
+    line(Stroke::new(1.0_f32, LINE), &|_| 0.0);
+    line(Stroke::new(1.8_f32, color), &|level_db| settings.gain_db(level_db));
+
+    let bar = Rect::from_min_max(pos2(rect.right() - 6.0, rect.top()), rect.max);
+    ui.painter().rect_filled(bar, 1.0, LINE);
+    // Full at -24 dB.
+    let depth = (-view.compression_db / 24.0).clamp(0.0, 1.0);
+    let reduced = Rect::from_min_size(bar.min, Vec2::new(bar.width(), depth * bar.height()));
+    ui.painter().rect_filled(reduced, 1.0, color);
+}
+
+/// Gain from 20 Hz to 20 kHz, within +/-18 dB.
+pub fn eq(ui: &mut Ui, size: Vec2, eq: &EqParams, color: Color32) {
+    let (rect, _) = screen(ui, size, Sense::hover());
+    let settings = eq.settings();
+    let color = if settings.on { color } else { color.gamma_multiply(0.4) };
+    ui.painter().hline(rect.x_range(), rect.center().y, Stroke::new(1.0_f32, LINE));
+    let gain_db = settings.response(48_000.0);
+    plot(ui, rect, Stroke::new(1.8_f32, color), |x| gain_db(20.0 * 1000.0_f32.powf(x)) / 18.0);
+}
+
+/// Fading of the reverb over four seconds.
+pub fn reverb(ui: &mut Ui, size: Vec2, reverb: &ReverbParams, color: Color32) {
+    let (rect, _) = screen(ui, size, Sense::hover());
+    let color = if reverb.on.value() { color } else { color.gamma_multiply(0.4) };
+    let decay = reverb.decay.value();
+    // The square root of the amplitude: shows more of the tail.
+    let level = |x: f32| 10.0_f32.powf(-1.5 * 4.0 * x / decay);
+    for side in [1.0, -1.0] {
+        plot(ui, rect, Stroke::new(1.8_f32, color), |x| side * level(x));
+    }
+}
+
+/// The notes of the neck, colored by the part they belong to. The bright one
+/// is being played, the others are faint unless `lit`.
+pub fn neck(ui: &mut Ui, size: Vec2, view: &View, lit: bool, low: Color32, high: Color32) {
+    let (rect, _) = screen(ui, size, Sense::hover());
+    let split = view.params.neck.split_at();
+    let open = view.params.strings.value().0.open_notes();
+    const FRETS: i32 = 24;
+    let notes = open[0]..=open[open.len() - 1] + FRETS;
+    let width = rect.width() / notes.clone().count() as f32;
+    for (i, note) in notes.enumerate() {
+        let cell = Rect::from_min_size(
+            pos2(rect.left() + i as f32 * width, rect.top()),
+            Vec2::new(width, rect.height() - 14.0),
+        );
+        let color = if split.is_some_and(|from| note >= from) { high } else { low };
+        let opacity = match (view.note == Some(note), lit) {
+            (true, _) => 1.0,
+            (false, true) => 0.4,
+            (false, false) => 0.15,
+        };
+        ui.painter().rect_filled(cell.shrink(1.0), 2.0, color.gamma_multiply(opacity));
+        // Names of the open strings, and of the split.
+        let is_split = split == Some(note);
+        if is_split || open.contains(&note) && split.is_none_or(|s| (s - note).abs() > 1) {
+            ui.painter().text(
+                pos2(cell.center().x, rect.bottom() + 3.0),
+                Align2::CENTER_BOTTOM,
+                note_name(note),
+                FontId::proportional(10.0),
+                if is_split { TEXT } else { DIM },
+            );
+        }
+    }
 }
 
 /// Swing of the delay on the left and right channels over two seconds.
@@ -201,7 +283,7 @@ pub fn filter(ui: &mut Ui, size: Vec2, view: &View, color: Color32) {
         plot(ui, rect, stroke, |x| {
             let ratio = LOW_HZ * (x * OCTAVES).exp2() / cutoff;
             // From -36 dB at the bottom to +24 dB at the top.
-            (response_db(p.filter_mode.value(), ratio, q) + 6.0) / 30.0
+            (response_db(p.filter_mode.value().0, ratio, q) + 6.0) / 30.0
         });
     };
     let playing = view.playing;

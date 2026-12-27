@@ -10,6 +10,7 @@ use nih_plug_egui::egui::{
 
 use super::{DIM, INSET, LINE, TEXT, View, source_color};
 use crate::modulation::{Destination, Source};
+use crate::params::Choice;
 
 const KNOB_SIZE: Vec2 = vec2(60.0, 60.0);
 const RADIUS: f32 = 16.0;
@@ -177,7 +178,7 @@ fn accept_source(
 
     response.context_menu(|ui| {
         for source in [Source::Envelope, Source::Adsr, Source::Lfo1, Source::Lfo2, Source::Note] {
-            let name = Source::variants()[source.to_index()];
+            let name = Choice(source).name();
             if ui.button(format!("Modulate with {name}")).clicked() {
                 view.params.connect(view.setter, source, destination);
                 ui.close_menu();
@@ -185,7 +186,7 @@ fn accept_source(
         }
         if ui.button("Remove modulations").clicked() {
             for slot in &view.params.mods {
-                if slot.destination.value() == destination {
+                if slot.destination.value().0 == destination {
                     slot.load(view.setter, crate::modulation::Slot::EMPTY);
                 }
             }
@@ -215,7 +216,7 @@ pub fn draw_dragged_source(ctx: &egui::Context) {
     ctx.layer_painter(layer).text(
         pointer + vec2(12.0, 12.0),
         Align2::LEFT_TOP,
-        Source::variants()[source.to_index()],
+        Choice(*source).name(),
         FontId::proportional(13.0),
         source_color(*source),
     );
@@ -301,7 +302,7 @@ pub fn combo<T: Enum + PartialEq + Copy + 'static>(
         .response
 }
 
-fn choose<P: Param>(view: &View, param: &P, value: P::Plain) {
+pub fn choose<P: Param>(view: &View, param: &P, value: P::Plain) {
     view.setter.begin_set_parameter(param);
     view.setter.set_parameter(param, value);
     view.setter.end_set_parameter(param);
