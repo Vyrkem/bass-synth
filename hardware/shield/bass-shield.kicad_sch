@@ -1,0 +1,169 @@
+(kicad_sch
+	(version 20250114)
+	(generator "bass")
+	(generator_version "9.0")
+	(uuid "5124bbc1-0b9f-5395-a2d6-d6355c252d1e")
+	(paper "A4")
+	(title_block
+		(title "Shield audio bass-synth pour Nucleo-H723ZG")
+		(rev "0.1")
+		(company "bass-synth")
+		(comment 1 "Brouillon à relire. CERN-OHL-S v2"))
+	(lib_symbols)
+	(sheet
+		(at 30.48 50.8)
+		(size 60.96 30.48)
+		(exclude_from_sim no)
+		(in_bom yes)
+		(on_board yes)
+		(dnp no)
+		(stroke
+			(width 0.15)
+			(type solid))
+		(fill
+			(color 0 0 0 0.0000))
+		(uuid "1e330be6-e873-5cc5-9e9a-e136771f5371")
+		(property "Sheetname" "Préampli"
+			(at 30.48 50.1 0)
+			(effects
+				(font
+					(size 1.27 1.27))
+				(justify left bottom)))
+		(property "Sheetfile" "preampli.kicad_sch"
+			(at 30.48 81.9 0)
+			(effects
+				(font
+					(size 1.27 1.27))
+				(justify left top)))
+		(instances
+			(project "bass-shield"
+				(path "/5124bbc1-0b9f-5395-a2d6-d6355c252d1e"
+					(page "2")))))
+	(sheet
+		(at 106.68 50.8)
+		(size 60.96 30.48)
+		(exclude_from_sim no)
+		(in_bom yes)
+		(on_board yes)
+		(dnp no)
+		(stroke
+			(width 0.15)
+			(type solid))
+		(fill
+			(color 0 0 0 0.0000))
+		(uuid "5a041278-78a0-5ccd-992a-e147df71d7ac")
+		(property "Sheetname" "Convertisseurs"
+			(at 106.68 50.1 0)
+			(effects
+				(font
+					(size 1.27 1.27))
+				(justify left bottom)))
+		(property "Sheetfile" "convertisseurs.kicad_sch"
+			(at 106.68 81.9 0)
+			(effects
+				(font
+					(size 1.27 1.27))
+				(justify left top)))
+		(instances
+			(project "bass-shield"
+				(path "/5124bbc1-0b9f-5395-a2d6-d6355c252d1e"
+					(page "3")))))
+	(sheet
+		(at 182.88 50.8)
+		(size 60.96 30.48)
+		(exclude_from_sim no)
+		(in_bom yes)
+		(on_board yes)
+		(dnp no)
+		(stroke
+			(width 0.15)
+			(type solid))
+		(fill
+			(color 0 0 0 0.0000))
+		(uuid "2fed95d0-c019-57b2-9ca9-9b76465d9d3e")
+		(property "Sheetname" "Alimentation"
+			(at 182.88 50.1 0)
+			(effects
+				(font
+					(size 1.27 1.27))
+				(justify left bottom)))
+		(property "Sheetfile" "alimentation.kicad_sch"
+			(at 182.88 81.9 0)
+			(effects
+				(font
+					(size 1.27 1.27))
+				(justify left top)))
+		(instances
+			(project "bass-shield"
+				(path "/5124bbc1-0b9f-5395-a2d6-d6355c252d1e"
+					(page "4")))))
+	(sheet
+		(at 30.48 101.6)
+		(size 60.96 30.48)
+		(exclude_from_sim no)
+		(in_bom yes)
+		(on_board yes)
+		(dnp no)
+		(stroke
+			(width 0.15)
+			(type solid))
+		(fill
+			(color 0 0 0 0.0000))
+		(uuid "6aceca4b-c264-5ac8-829e-b74c4c57006f")
+		(property "Sheetname" "Nucleo et E-S"
+			(at 30.48 100.9 0)
+			(effects
+				(font
+					(size 1.27 1.27))
+				(justify left bottom)))
+		(property "Sheetfile" "nucleo.kicad_sch"
+			(at 30.48 132.7 0)
+			(effects
+				(font
+					(size 1.27 1.27))
+				(justify left top)))
+		(instances
+			(project "bass-shield"
+				(path "/5124bbc1-0b9f-5395-a2d6-d6355c252d1e"
+					(page "5")))))
+	(sheet
+		(at 106.68 101.6)
+		(size 60.96 30.48)
+		(exclude_from_sim no)
+		(in_bom yes)
+		(on_board yes)
+		(dnp no)
+		(stroke
+			(width 0.15)
+			(type solid))
+		(fill
+			(color 0 0 0 0.0000))
+		(uuid "81af3d56-4cae-59da-a3f0-cffc5217348d")
+		(property "Sheetname" "Bypass et MIDI IN"
+			(at 106.68 100.9 0)
+			(effects
+				(font
+					(size 1.27 1.27))
+				(justify left bottom)))
+		(property "Sheetfile" "bypass-midi.kicad_sch"
+			(at 106.68 132.7 0)
+			(effects
+				(font
+					(size 1.27 1.27))
+				(justify left top)))
+		(instances
+			(project "bass-shield"
+				(path "/5124bbc1-0b9f-5395-a2d6-d6355c252d1e"
+					(page "6")))))
+	(sheet_instances
+		(path "/"
+			(page "1")))
+	(text "basse → préampli → PCM1808 → H723 → PCM5102A → sortie"
+		(exclude_from_sim no)
+		(at 30.48 30.48 0)
+		(effects
+			(font
+				(size 2.5 2.5))
+			(justify left top))
+		(uuid "4636f2bd-3d33-5226-8379-e7fa210db09e"))
+	(embedded_fonts no))

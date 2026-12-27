@@ -1,0 +1,82 @@
+(kicad_sch
+	(version 20250114)
+	(generator "bass")
+	(generator_version "9.0")
+	(uuid "658a78c2-754e-5b48-983c-4ba8b09c46c9")
+	(paper "A4")
+	(title_block
+		(title "Façade bass-synth : contrôles pour la carte écran ESP32-P4")
+		(rev "0.1")
+		(company "bass-synth")
+		(comment 1 "Brouillon à relire. CERN-OHL-S v2"))
+	(lib_symbols)
+	(sheet
+		(at 30.48 50.8)
+		(size 60.96 30.48)
+		(exclude_from_sim no)
+		(in_bom yes)
+		(on_board yes)
+		(dnp no)
+		(stroke
+			(width 0.15)
+			(type solid))
+		(fill
+			(color 0 0 0 0.0000))
+		(uuid "2f4109d3-47e8-5d92-af5c-4b3b491a6cf4")
+		(property "Sheetname" "Écran ESP32-P4"
+			(at 30.48 50.1 0)
+			(effects
+				(font
+					(size 1.27 1.27))
+				(justify left bottom)))
+		(property "Sheetfile" "ecran-p4.kicad_sch"
+			(at 30.48 81.9 0)
+			(effects
+				(font
+					(size 1.27 1.27))
+				(justify left top)))
+		(instances
+			(project "bass-facade"
+				(path "/658a78c2-754e-5b48-983c-4ba8b09c46c9"
+					(page "2")))))
+	(sheet
+		(at 106.68 50.8)
+		(size 60.96 30.48)
+		(exclude_from_sim no)
+		(in_bom yes)
+		(on_board yes)
+		(dnp no)
+		(stroke
+			(width 0.15)
+			(type solid))
+		(fill
+			(color 0 0 0 0.0000))
+		(uuid "a1ba08a5-3201-5700-8d94-2ae2cb979db2")
+		(property "Sheetname" "Contrôles"
+			(at 106.68 50.1 0)
+			(effects
+				(font
+					(size 1.27 1.27))
+				(justify left bottom)))
+		(property "Sheetfile" "controles.kicad_sch"
+			(at 106.68 81.9 0)
+			(effects
+				(font
+					(size 1.27 1.27))
+				(justify left top)))
+		(instances
+			(project "bass-facade"
+				(path "/658a78c2-754e-5b48-983c-4ba8b09c46c9"
+					(page "3")))))
+	(sheet_instances
+		(path "/"
+			(page "1")))
+	(text "contrôles → ESP32-P4 (écran, SD, Bluetooth) → nappe → H723"
+		(exclude_from_sim no)
+		(at 30.48 30.48 0)
+		(effects
+			(font
+				(size 2.5 2.5))
+			(justify left top))
+		(uuid "dfc0b70f-6a84-52f3-abc1-383bf677c773"))
+	(embedded_fonts no))

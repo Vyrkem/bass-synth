@@ -1,0 +1,4 @@
+(sym_lib_table
+  (version 7)
+  (lib (name "bass")(type "KiCad")(uri "${KIPRJMOD}/bass.kicad_sym")(options "")(descr "Symboles du projet"))
+)
